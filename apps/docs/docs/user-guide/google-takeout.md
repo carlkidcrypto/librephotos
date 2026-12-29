@@ -53,6 +53,9 @@ python manage.py import_takeout \
   `--layout relative` preserves the archive folder structure.
 - **Optional cleanup**: Passing `--delete-processed-zips` deletes a source `.zip` only after it
   finishes with zero errors.
+- **Archive safety**: Symlinks, path-traversal entries, oversized or high-compression-ratio zip
+  entries, and deeply nested JSON sidecars are skipped safely, and `--delete-processed-zips` never
+  deletes symlinks.
 
 ## What is read {#what-is-read}
 
