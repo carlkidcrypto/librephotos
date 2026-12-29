@@ -68,6 +68,7 @@ class ImportConfig:
     delete_processed_zips: bool = False
     force_replay: bool = False
     dry_run: bool = False
+    fsync_files: bool = False
 
 
 @dataclass
@@ -139,6 +140,7 @@ class ImportContext:
     config: ImportConfig
     state: ImportState
     summary: ImportSummary
+    created_dirs: set[Path] = field(default_factory=set)
 
 
 def extract_series_id(zip_path: Path) -> str:
@@ -233,22 +235,41 @@ def save_state(state_file: Path, state: ImportState) -> None:
         "sidecars": {k: vars(v) for k, v in state.sidecars.items()},
         "pending_sidecars": {k: vars(v) for k, v in state.pending_sidecars.items()},
     }
+    serialized = json.dumps(payload, separators=(",", ":"))
     tmp_path = state_file.with_name(f"{state_file.name}.tmp.{os.getpid()}")
     with tmp_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write(serialized)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp_path, state_file)
 
 
-def atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def ensure_parent_dir(dest: Path, created_dirs: set[Path] | None = None) -> None:
+    parent = dest.parent
+    if created_dirs is not None:
+        if parent in created_dirs:
+            return
+        parent.mkdir(parents=True, exist_ok=True)
+        created_dirs.add(parent)
+        return
+    parent.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_write_bytes(
+    dest: Path,
+    data: bytes,
+    *,
+    fsync_file: bool = False,
+    created_dirs: set[Path] | None = None,
+) -> None:
+    ensure_parent_dir(dest, created_dirs)
     part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
     try:
         with part.open("wb") as handle:
             handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+            if fsync_file:
+                handle.flush()
+                os.fsync(handle.fileno())
         os.replace(part, dest)
     except OSError:
         if part.exists():
@@ -256,8 +277,14 @@ def atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
-def atomic_move_temp_file(src_temp: Path, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def atomic_move_temp_file(
+    src_temp: Path,
+    dest: Path,
+    *,
+    fsync_file: bool = False,
+    created_dirs: set[Path] | None = None,
+) -> None:
+    ensure_parent_dir(dest, created_dirs)
     part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
     try:
         with src_temp.open("rb") as src, part.open("wb") as dst:
@@ -266,8 +293,9 @@ def atomic_move_temp_file(src_temp: Path, dest: Path) -> None:
                 if not chunk:
                     break
                 dst.write(chunk)
-            dst.flush()
-            os.fsync(dst.fileno())
+            if fsync_file:
+                dst.flush()
+                os.fsync(dst.fileno())
         os.replace(part, dest)
     except OSError:
         if part.exists():
@@ -317,13 +345,18 @@ def stream_zip_entry(
 
 
 def write_sidecar_for_payload(
-    config: ImportConfig,
+    ctx: ImportContext,
     payload_dest: Path,
     raw_bytes: bytes,
 ) -> Path:
     sidecar_dest = Path(f"{payload_dest}.json")
-    if not config.dry_run and not sidecar_dest.exists():
-        atomic_write_bytes(sidecar_dest, raw_bytes)
+    if not ctx.config.dry_run and not sidecar_dest.exists():
+        atomic_write_bytes(
+            sidecar_dest,
+            raw_bytes,
+            fsync_file=ctx.config.fsync_files,
+            created_dirs=ctx.created_dirs,
+        )
     return sidecar_dest
 
 
@@ -339,7 +372,7 @@ def reconcile_pending_sidecar(
     if scoped_sidecar in ctx.state.sidecars:
         return
     sidecar_dest = write_sidecar_for_payload(
-        ctx.config,
+        ctx,
         Path(source_rec.dest_path),
         pending.content_json.encode("utf-8"),
     )
@@ -373,9 +406,19 @@ def process_media_entry(
             dest_path = compute_media_dest(ctx.config, sha256, ext, logical_path)
             if not ctx.config.dry_run and not dest_path.exists():
                 if mem_bytes is not None:
-                    atomic_write_bytes(dest_path, mem_bytes)
+                    atomic_write_bytes(
+                        dest_path,
+                        mem_bytes,
+                        fsync_file=ctx.config.fsync_files,
+                        created_dirs=ctx.created_dirs,
+                    )
                 elif tmp_path is not None:
-                    atomic_move_temp_file(tmp_path, dest_path)
+                    atomic_move_temp_file(
+                        tmp_path,
+                        dest_path,
+                        fsync_file=ctx.config.fsync_files,
+                        created_dirs=ctx.created_dirs,
+                    )
             ctx.state.payloads[sha256] = PayloadRecord(
                 sha256=sha256,
                 dest_path=str(dest_path),
@@ -433,7 +476,7 @@ def process_sidecar_entry(
             ctx.summary.sidecars_pending += 1
         return
     sidecar_dest = write_sidecar_for_payload(
-        ctx.config,
+        ctx,
         Path(source_rec.dest_path),
         raw_bytes,
     )
