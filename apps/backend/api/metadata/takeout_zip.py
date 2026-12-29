@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import unicodedata
 import zipfile
@@ -17,6 +18,8 @@ logger = logging.getLogger(__name__)
 IN_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024
 COPY_CHUNK_BYTES = 1024 * 1024
 TAKEOUT_JSON_MAX_BYTES = 512 * 1024
+MAX_ARCHIVE_PATH_LEN = 1024
+RATIO_CHECK_MIN_BYTES = 10 * 1024 * 1024
 NAME_LIMIT = 46
 SUPPLEMENTAL_SUFFIX = ".supplemental-metadata"
 SERIES_RE = re.compile(r"^(takeout-\d{8}T\d{6}Z)", re.IGNORECASE)
@@ -69,6 +72,16 @@ class ImportConfig:
     force_replay: bool = False
     dry_run: bool = False
     fsync_files: bool = False
+    max_entry_bytes: int = 8 * 1024 * 1024 * 1024
+    max_total_bytes: int = 500 * 1024 * 1024 * 1024
+    max_entries_per_zip: int = 100_000
+    max_compression_ratio: float = 100.0
+    max_pending_sidecars: int = 20_000
+    max_pending_sidecar_bytes: int = 64 * 1024 * 1024
+
+
+class ArchiveSecurityError(ValueError):
+    pass
 
 
 @dataclass
@@ -140,7 +153,10 @@ class ImportContext:
     config: ImportConfig
     state: ImportState
     summary: ImportSummary
+    dest_root_resolved: Path = field(default_factory=Path)
     created_dirs: set[Path] = field(default_factory=set)
+    total_decompressed_bytes: int = 0
+    pending_sidecar_bytes: int = 0
 
 
 def extract_series_id(zip_path: Path) -> str:
@@ -150,11 +166,20 @@ def extract_series_id(zip_path: Path) -> str:
     return zip_path.stem
 
 
+def is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    unix_mode = info.external_attr >> 16
+    return stat.S_ISLNK(unix_mode)
+
+
 def normalize_archive_path(raw_name: str) -> str | None:
+    if "\x00" in raw_name or len(raw_name) > MAX_ARCHIVE_PATH_LEN:
+        return None
     cleaned = unicodedata.normalize("NFC", raw_name.replace("\\", "/")).lstrip("/")
     if not cleaned or cleaned.endswith("/"):
         return None
     parts = cleaned.split("/")
+    if ":" in parts[0]:
+        return None
     if any(part in ("", ".", "..") for part in parts):
         return None
     return "/".join(parts)
@@ -200,7 +225,7 @@ def is_takeout_media_json(raw_bytes: bytes) -> bool:
         return False
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError:
+    except UnicodeDecodeError, json.JSONDecodeError, RecursionError:
         return False
     return isinstance(parsed, dict) and isinstance(parsed.get("photoTakenTime"), dict)
 
@@ -255,17 +280,36 @@ def ensure_parent_dir(dest: Path, created_dirs: set[Path] | None = None) -> None
     parent.mkdir(parents=True, exist_ok=True)
 
 
+def assert_safe_destination(dest: Path, dest_root_resolved: Path) -> None:
+    if dest.is_symlink():
+        raise ArchiveSecurityError("refusing to write through symlink destination")
+    parent = dest.parent
+    if parent.is_symlink():
+        raise ArchiveSecurityError("refusing to write through symlink parent")
+    resolved_parent = parent.resolve()
+    if not resolved_parent.is_relative_to(dest_root_resolved):
+        raise ArchiveSecurityError("destination escapes dest_root")
+
+
 def atomic_write_bytes(
     dest: Path,
     data: bytes,
     *,
     fsync_file: bool = False,
     created_dirs: set[Path] | None = None,
+    dest_root_resolved: Path | None = None,
 ) -> None:
     ensure_parent_dir(dest, created_dirs)
-    part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    if dest_root_resolved is not None:
+        assert_safe_destination(dest, dest_root_resolved)
+    fd, part_name = tempfile.mkstemp(
+        dir=dest.parent,
+        prefix=f".{dest.name}.",
+        suffix=".part",
+    )
+    part = Path(part_name)
     try:
-        with part.open("wb") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             if fsync_file:
                 handle.flush()
@@ -283,11 +327,19 @@ def atomic_move_temp_file(
     *,
     fsync_file: bool = False,
     created_dirs: set[Path] | None = None,
+    dest_root_resolved: Path | None = None,
 ) -> None:
     ensure_parent_dir(dest, created_dirs)
-    part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    if dest_root_resolved is not None:
+        assert_safe_destination(dest, dest_root_resolved)
+    fd, part_name = tempfile.mkstemp(
+        dir=dest.parent,
+        prefix=f".{dest.name}.",
+        suffix=".part",
+    )
+    part = Path(part_name)
     try:
-        with src_temp.open("rb") as src, part.open("wb") as dst:
+        with src_temp.open("rb") as src, os.fdopen(fd, "wb") as dst:
             while True:
                 chunk = src.read(COPY_CHUNK_BYTES)
                 if not chunk:
@@ -315,31 +367,66 @@ def compute_media_dest(
     return config.dest_root / shard / f"{sha256}{ext}"
 
 
+def check_decompression_limits(
+    total: int,
+    compress_size: int,
+    ctx: ImportContext,
+) -> None:
+    if total > ctx.config.max_entry_bytes:
+        raise ArchiveSecurityError("zip entry exceeds max_entry_bytes")
+    if ctx.total_decompressed_bytes + total > ctx.config.max_total_bytes:
+        raise ArchiveSecurityError("archive exceeds max_total_bytes")
+    if (
+        total >= RATIO_CHECK_MIN_BYTES
+        and compress_size > 0
+        and (total / compress_size) > ctx.config.max_compression_ratio
+    ):
+        raise ArchiveSecurityError("zip entry exceeds max_compression_ratio")
+
+
 def stream_zip_entry(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
+    ctx: ImportContext,
 ) -> tuple[str, int, bytes | None, Path | None]:
     digest = hashlib.sha256()
-    if info.file_size <= IN_MEMORY_LIMIT_BYTES:
-        with zf.open(info, "r") as stream:
-            data = stream.read()
-        digest.update(data)
-        return digest.hexdigest().upper(), len(data), data, None
-    fd, tmp_name = tempfile.mkstemp(prefix="lp_takeout_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
+    mem_chunks: list[bytes] = []
+    tmp_path: Path | None = None
+    tmp_file = None
     total = 0
+    spill_immediately = info.file_size > IN_MEMORY_LIMIT_BYTES
     try:
-        with os.fdopen(fd, "wb") as out, zf.open(info, "r") as stream:
+        with zf.open(info, "r") as stream:
             while True:
                 chunk = stream.read(COPY_CHUNK_BYTES)
                 if not chunk:
                     break
-                digest.update(chunk)
-                out.write(chunk)
                 total += len(chunk)
-        return digest.hexdigest().upper(), total, None, tmp_path
+                check_decompression_limits(total, info.compress_size, ctx)
+                digest.update(chunk)
+                if tmp_file is not None:
+                    tmp_file.write(chunk)
+                elif not spill_immediately and total <= IN_MEMORY_LIMIT_BYTES:
+                    mem_chunks.append(chunk)
+                else:
+                    fd, tmp_name = tempfile.mkstemp(prefix="lp_takeout_", suffix=".tmp")
+                    tmp_path = Path(tmp_name)
+                    tmp_file = os.fdopen(fd, "wb")
+                    for buffered in mem_chunks:
+                        tmp_file.write(buffered)
+                    mem_chunks.clear()
+                    tmp_file.write(chunk)
+        if tmp_file is not None:
+            tmp_file.close()
+            tmp_file = None
+        ctx.total_decompressed_bytes += total
+        if tmp_path is not None:
+            return digest.hexdigest().upper(), total, None, tmp_path
+        return digest.hexdigest().upper(), total, b"".join(mem_chunks), None
     except Exception:
-        if tmp_path.exists():
+        if tmp_file is not None:
+            tmp_file.close()
+        if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink()
         raise
 
@@ -356,6 +443,7 @@ def write_sidecar_for_payload(
             raw_bytes,
             fsync_file=ctx.config.fsync_files,
             created_dirs=ctx.created_dirs,
+            dest_root_resolved=ctx.dest_root_resolved,
         )
     return sidecar_dest
 
@@ -394,7 +482,7 @@ def process_media_entry(
     ctx: ImportContext,
 ) -> None:
     ext = Path(logical_path).suffix.lower()
-    sha256, size, mem_bytes, tmp_path = stream_zip_entry(zf, info)
+    sha256, size, mem_bytes, tmp_path = stream_zip_entry(zf, info, ctx)
     try:
         if size == 0:
             return
@@ -411,6 +499,7 @@ def process_media_entry(
                         mem_bytes,
                         fsync_file=ctx.config.fsync_files,
                         created_dirs=ctx.created_dirs,
+                        dest_root_resolved=ctx.dest_root_resolved,
                     )
                 elif tmp_path is not None:
                     atomic_move_temp_file(
@@ -418,6 +507,7 @@ def process_media_entry(
                         dest_path,
                         fsync_file=ctx.config.fsync_files,
                         created_dirs=ctx.created_dirs,
+                        dest_root_resolved=ctx.dest_root_resolved,
                     )
             ctx.state.payloads[sha256] = PayloadRecord(
                 sha256=sha256,
@@ -460,19 +550,28 @@ def process_sidecar_entry(
     if scoped_sidecar in ctx.state.sidecars:
         return
     with zf.open(info, "r") as stream:
-        raw_bytes = stream.read()
+        raw_bytes = stream.read(TAKEOUT_JSON_MAX_BYTES + 1)
+    if len(raw_bytes) > TAKEOUT_JSON_MAX_BYTES:
+        raise ArchiveSecurityError("sidecar json exceeds TAKEOUT_JSON_MAX_BYTES")
     if not is_takeout_media_json(raw_bytes):
         return
     scoped_target = make_scoped_key(series_id, target_path)
     source_rec = ctx.state.source_paths.get(scoped_target)
     if source_rec is None:
         if scoped_target not in ctx.state.pending_sidecars:
+            if (
+                len(ctx.state.pending_sidecars) >= ctx.config.max_pending_sidecars
+                or ctx.pending_sidecar_bytes + len(raw_bytes)
+                > ctx.config.max_pending_sidecar_bytes
+            ):
+                raise ArchiveSecurityError("pending sidecar limit exceeded")
             ctx.state.pending_sidecars[scoped_target] = PendingSidecar(
                 series_id=series_id,
                 sidecar_path=logical_path,
                 target_path=target_path,
                 content_json=raw_bytes.decode("utf-8"),
             )
+            ctx.pending_sidecar_bytes += len(raw_bytes)
             ctx.summary.sidecars_pending += 1
         return
     sidecar_dest = write_sidecar_for_payload(
@@ -504,6 +603,29 @@ def should_skip_zip(
     return checkpoint.size == stat.st_size and checkpoint.mtime_ns == stat.st_mtime_ns
 
 
+def collect_archive_entries(
+    zf: zipfile.ZipFile,
+    max_entries: int,
+) -> tuple[list[tuple[zipfile.ZipInfo, str]], list[tuple[zipfile.ZipInfo, str]]]:
+    entries = zf.infolist()
+    if len(entries) > max_entries:
+        raise ArchiveSecurityError("archive exceeds max_entries_per_zip")
+    media_entries: list[tuple[zipfile.ZipInfo, str]] = []
+    sidecar_entries: list[tuple[zipfile.ZipInfo, str]] = []
+    for info in entries:
+        if is_zip_symlink(info):
+            continue
+        logical_path = normalize_archive_path(info.filename)
+        if logical_path is None:
+            continue
+        ext = Path(logical_path).suffix.lower()
+        if ext == ".json":
+            sidecar_entries.append((info, logical_path))
+        elif ext in MEDIA_EXTENSIONS:
+            media_entries.append((info, logical_path))
+    return media_entries, sidecar_entries
+
+
 def process_single_zip(
     zip_path: Path,
     config: ImportConfig,
@@ -515,48 +637,50 @@ def process_single_zip(
         return
 
     series_id = extract_series_id(zip_path)
-    stat = zip_path.stat()
+    zip_stat = zip_path.stat()
     zip_errors = 0
+
+    config.dest_root.mkdir(parents=True, exist_ok=True)
+    dest_root_resolved = config.dest_root.resolve()
+    pending_bytes = sum(
+        len(p.content_json.encode("utf-8")) for p in state.pending_sidecars.values()
+    )
+    ctx = ImportContext(
+        config=config,
+        state=state,
+        summary=summary,
+        dest_root_resolved=dest_root_resolved,
+        pending_sidecar_bytes=pending_bytes,
+    )
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            entries = zf.infolist()
-            media_entries: list[tuple[zipfile.ZipInfo, str]] = []
-            sidecar_entries: list[tuple[zipfile.ZipInfo, str]] = []
-            for info in entries:
-                logical_path = normalize_archive_path(info.filename)
-                if logical_path is None:
-                    continue
-                ext = Path(logical_path).suffix.lower()
-                if ext == ".json":
-                    sidecar_entries.append((info, logical_path))
-                elif ext in MEDIA_EXTENSIONS:
-                    media_entries.append((info, logical_path))
-
-            ctx = ImportContext(config=config, state=state, summary=summary)
+            media_entries, sidecar_entries = collect_archive_entries(
+                zf, config.max_entries_per_zip
+            )
             for info, logical_path in media_entries:
                 try:
                     process_media_entry(zf, info, series_id, logical_path, ctx)
-                except (OSError, zipfile.BadZipFile) as exc:
+                except (OSError, zipfile.BadZipFile, ArchiveSecurityError) as exc:
                     zip_errors += 1
                     summary.errors += 1
                     logger.warning(
-                        "takeout import skipped unreadable media entry: %s", exc
+                        "takeout import skipped media entry: %s", type(exc).__name__
                     )
 
             for info, logical_path in sidecar_entries:
                 try:
                     process_sidecar_entry(zf, info, series_id, logical_path, ctx)
-                except (OSError, zipfile.BadZipFile) as exc:
+                except (OSError, zipfile.BadZipFile, ArchiveSecurityError) as exc:
                     zip_errors += 1
                     summary.errors += 1
                     logger.warning(
-                        "takeout import skipped unreadable sidecar entry: %s", exc
+                        "takeout import skipped sidecar entry: %s", type(exc).__name__
                     )
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, zipfile.BadZipFile, ArchiveSecurityError) as exc:
         zip_errors += 1
         summary.errors += 1
-        logger.warning("takeout import failed to open archive: %s", exc)
+        logger.warning("takeout import rejected archive: %s", type(exc).__name__)
 
     deleted = False
     if (
@@ -564,6 +688,7 @@ def process_single_zip(
         and config.delete_processed_zips
         and not config.dry_run
         and zip_path.suffix.lower() == ".zip"
+        and not zip_path.is_symlink()
         and zip_path.is_file()
     ):
         zip_path.unlink()
@@ -572,8 +697,8 @@ def process_single_zip(
 
     state.completed_zips[zip_path.name] = ZipCheckpoint(
         name=zip_path.name,
-        size=stat.st_size,
-        mtime_ns=stat.st_mtime_ns,
+        size=zip_stat.st_size,
+        mtime_ns=zip_stat.st_mtime_ns,
         errors=zip_errors,
         deleted=deleted,
     )
