@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+from api.metadata.takeout_zip import (
+    ImportConfig,
+    extract_series_id,
+    import_takeout_zips,
+    load_state,
+    normalize_archive_path,
+    resolve_sidecar_target_path,
+)
+
+TINY_PNG_A = b"\x89PNG\r\n\x1a\nPAYLOAD_ALPHA_0001"
+TINY_PNG_B = b"\x89PNG\r\n\x1a\nPAYLOAD_BRAVO_0002"
+TINY_PNG_C = b"\x89PNG\r\n\x1a\nPAYLOAD_CHARLIE_0003"
+
+
+def make_takeout_json(title: str, timestamp: int, description: str) -> bytes:
+    payload = {
+        "title": title,
+        "description": description,
+        "photoTakenTime": {"timestamp": str(timestamp)},
+        "geoData": {"latitude": 37.7749, "longitude": -122.4194, "altitude": 10.0},
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def write_zip64(zip_path: Path, entries: dict[str, bytes]) -> Path:
+    with zipfile.ZipFile(
+        zip_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
+    ) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return zip_path
+
+
+def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+
+    zip_001 = write_zip64(
+        src_dir / "takeout-20261229T000000Z-001.zip",
+        {
+            "Takeout/Google Photos/Photos from 2026/IMG_001.png": TINY_PNG_A,
+            "Takeout/Google Photos/Photos from 2026/IMG_001.png.supplemental-metadata.json": make_takeout_json(
+                "IMG_001.png", 1767000001, "Alpha in year folder"
+            ),
+            "Takeout/Google Photos/Photos from 2026/IMG_002.png": TINY_PNG_B,
+            "Takeout/Google Photos/Other Folder/IMG_001.png": TINY_PNG_C,
+        },
+    )
+
+    zip_002 = write_zip64(
+        src_dir / "takeout-20261229T000000Z-002.zip",
+        {
+            "Takeout/Google Photos/Album Trip/VACATION_A.png": TINY_PNG_A,
+            "Takeout/Google Photos/Album Trip/VACATION_A.png.supplemental-metadata.json": make_takeout_json(
+                "VACATION_A.png", 1767000001, "Alpha in album"
+            ),
+            "Takeout/Google Photos/Photos from 2026/IMG_002.png.supplemental-metadata.json": make_takeout_json(
+                "IMG_002.png", 1767000002, "Bravo delayed sidecar"
+            ),
+        },
+    )
+
+    config = ImportConfig(dest_root=dest_dir, state_file=state_file, layout="shard")
+
+    summary_1, state_1 = import_takeout_zips([zip_001], config)
+    assert summary_1.zips_processed == 1
+    assert summary_1.media_added == 3
+    assert summary_1.media_deduplicated == 0
+    assert summary_1.sidecars_associated == 1
+    assert summary_1.errors == 0
+    assert len(state_1.payloads) == 3
+    assert len(state_1.source_paths) == 3
+    assert len(state_1.sidecars) == 1
+
+    reloaded_before_002 = load_state(state_file)
+    assert len(reloaded_before_002.payloads) == 3
+    assert len(reloaded_before_002.source_paths) == 3
+
+    summary_2, state_2 = import_takeout_zips([zip_002], config)
+    assert summary_2.zips_processed == 1
+    assert summary_2.media_added == 0
+    assert summary_2.media_deduplicated == 1
+    assert summary_2.sidecars_associated == 2
+    assert summary_2.errors == 0
+    assert len(state_2.payloads) == 3
+    assert len(state_2.source_paths) == 4
+    assert len(state_2.sidecars) == 3
+    assert len(state_2.pending_sidecars) == 0
+
+    b_record = state_2.source_paths[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Photos from 2026/IMG_002.png"
+    ]
+    b_sidecar_file = Path(f"{b_record.dest_path}.json")
+    assert b_sidecar_file.exists()
+    assert json.loads(b_sidecar_file.read_text(encoding="utf-8"))["description"] == (
+        "Bravo delayed sidecar"
+    )
+
+    a_year = state_2.source_paths[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Photos from 2026/IMG_001.png"
+    ]
+    a_album = state_2.source_paths[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Album Trip/VACATION_A.png"
+    ]
+    c_other = state_2.source_paths[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Other Folder/IMG_001.png"
+    ]
+    assert a_year.sha256 == a_album.sha256
+    assert a_year.dest_path == a_album.dest_path
+    assert c_other.sha256 != a_year.sha256
+    assert c_other.dest_path != a_year.dest_path
+
+    replay_config = ImportConfig(
+        dest_root=dest_dir,
+        state_file=state_file,
+        layout="shard",
+        force_replay=True,
+    )
+    summary_replay, state_replay = import_takeout_zips([zip_002], replay_config)
+    assert summary_replay.errors == 0
+    assert summary_replay.media_added == 0
+    assert summary_replay.sidecars_associated == 0
+    assert len(state_replay.payloads) == 3
+    assert len(state_replay.source_paths) == 4
+    assert len(state_replay.sidecars) == 3
+    assert len(state_replay.pending_sidecars) == 0
+
+
+def test_sidecar_arriving_before_media_reconciles_after_restart(tmp_path: Path) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+
+    zip_001 = write_zip64(
+        src_dir / "takeout-20261229T010000Z-001.zip",
+        {
+            "Takeout/Google Photos/Photos from 2026/LATE.png.json": make_takeout_json(
+                "LATE.png", 1767000100, "Arrived early"
+            ),
+        },
+    )
+    zip_002 = write_zip64(
+        src_dir / "takeout-20261229T010000Z-002.zip",
+        {
+            "Takeout/Google Photos/Photos from 2026/LATE.png": TINY_PNG_B,
+        },
+    )
+
+    config = ImportConfig(dest_root=dest_dir, state_file=state_file, layout="relative")
+    summary_1, state_1 = import_takeout_zips([zip_001], config)
+    assert summary_1.sidecars_pending == 1
+    assert len(state_1.pending_sidecars) == 1
+
+    summary_2, state_2 = import_takeout_zips([zip_002], config)
+    assert summary_2.media_added == 1
+    assert summary_2.sidecars_associated == 1
+    assert summary_2.sidecars_pending == 0
+    assert len(state_2.pending_sidecars) == 0
+    assert len(state_2.sidecars) == 1
+    dest_media = dest_dir / "Takeout/Google Photos/Photos from 2026/LATE.png"
+    assert dest_media.exists()
+    assert Path(f"{dest_media}.json").exists()
+
+
+def test_delete_processed_zips_respects_error_and_extension_guards(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+
+    good_zip = write_zip64(
+        src_dir / "takeout-20261229T020000Z-001.zip",
+        {"Takeout/Google Photos/IMG_10.png": TINY_PNG_A},
+    )
+    bad_zip = src_dir / "takeout-20261229T020000Z-002.zip"
+    bad_zip.write_bytes(b"not a valid zip archive")
+    non_zip = src_dir / "notes.txt"
+    non_zip.write_text("keep me", encoding="utf-8")
+
+    config = ImportConfig(
+        dest_root=dest_dir,
+        state_file=state_file,
+        delete_processed_zips=True,
+    )
+    summary, state = import_takeout_zips([good_zip, bad_zip], config)
+    assert summary.zips_deleted == 1
+    assert summary.errors == 1
+    assert not good_zip.exists()
+    assert bad_zip.exists()
+    assert non_zip.exists()
+    assert state.completed_zips[good_zip.name].deleted is True
+    assert state.completed_zips[bad_zip.name].deleted is False
+    assert state.completed_zips[bad_zip.name].errors == 1
+
+
+def test_path_helpers_and_zip_slip_rejection(tmp_path: Path) -> None:
+    assert normalize_archive_path("../escape.jpg") is None
+    assert normalize_archive_path("Takeout/../../escape.jpg") is None
+    assert normalize_archive_path("Takeout/dir/") is None
+    assert (
+        normalize_archive_path("Takeout\\Photos\\IMG.jpg") == "Takeout/Photos/IMG.jpg"
+    )
+    assert (
+        resolve_sidecar_target_path("Photos/IMG_1.jpg.supplemental-metadata.json")
+        == "Photos/IMG_1.jpg"
+    )
+    assert (
+        resolve_sidecar_target_path("Photos/IMG_1.jpg.supplemental-metada.json")
+        == "Photos/IMG_1.jpg"
+    )
+    assert (
+        resolve_sidecar_target_path("Photos/IMG_1.jpg(1).json") == "Photos/IMG_1(1).jpg"
+    )
+    assert resolve_sidecar_target_path("Photos/metadata.json") is None
+    assert (
+        extract_series_id(Path("takeout-20261226T210939Z-1-001.zip"))
+        == "takeout-20261226T210939Z"
+    )
+
+    src_zip = write_zip64(
+        tmp_path / "takeout-20261229T030000Z-001.zip",
+        {
+            "../evil.png": TINY_PNG_A,
+            "Takeout/Google Photos/Album/metadata.json": b'{"title":"Album"}',
+        },
+    )
+    config = ImportConfig(
+        dest_root=tmp_path / "library",
+        state_file=tmp_path / "state.json",
+    )
+    summary, state = import_takeout_zips([src_zip], config)
+    assert summary.media_added == 0
+    assert summary.sidecars_associated == 0
+    assert len(state.payloads) == 0
+    assert not (tmp_path / "evil.png").exists()

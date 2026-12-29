@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import tempfile
+import unicodedata
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+logger = logging.getLogger(__name__)
+
+IN_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024
+COPY_CHUNK_BYTES = 1024 * 1024
+TAKEOUT_JSON_MAX_BYTES = 512 * 1024
+NAME_LIMIT = 46
+SUPPLEMENTAL_SUFFIX = ".supplemental-metadata"
+SERIES_RE = re.compile(r"^(takeout-\d{8}T\d{6}Z)", re.IGNORECASE)
+COUNTER_RE = re.compile(r"\(\d+\)$")
+
+MEDIA_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".heic",
+        ".heif",
+        ".avif",
+        ".dng",
+        ".cr2",
+        ".cr3",
+        ".nef",
+        ".arw",
+        ".orf",
+        ".rw2",
+        ".raf",
+        ".mp4",
+        ".mov",
+        ".m4v",
+        ".avi",
+        ".mkv",
+        ".webm",
+        ".3gp",
+        ".mts",
+        ".m2ts",
+        ".mp",
+    }
+)
+
+LayoutMode = Literal["shard", "relative"]
+
+
+@dataclass(frozen=True)
+class ImportConfig:
+    dest_root: Path
+    state_file: Path
+    layout: LayoutMode = "shard"
+    keep_json: bool = True
+    delete_processed_zips: bool = False
+    force_replay: bool = False
+    dry_run: bool = False
+
+
+@dataclass
+class PayloadRecord:
+    sha256: str
+    dest_path: str
+    extension: str
+    size: int
+
+
+@dataclass
+class SourcePathRecord:
+    series_id: str
+    logical_path: str
+    sha256: str
+    dest_path: str
+
+
+@dataclass
+class SidecarRecord:
+    series_id: str
+    sidecar_path: str
+    target_path: str
+    sha256: str
+    dest_path: str
+
+
+@dataclass
+class PendingSidecar:
+    series_id: str
+    sidecar_path: str
+    target_path: str
+    content_json: str
+
+
+@dataclass
+class ZipCheckpoint:
+    name: str
+    size: int
+    mtime_ns: int
+    errors: int
+    deleted: bool
+
+
+@dataclass
+class ImportState:
+    completed_zips: dict[str, ZipCheckpoint] = field(default_factory=dict)
+    payloads: dict[str, PayloadRecord] = field(default_factory=dict)
+    source_paths: dict[str, SourcePathRecord] = field(default_factory=dict)
+    sidecars: dict[str, SidecarRecord] = field(default_factory=dict)
+    pending_sidecars: dict[str, PendingSidecar] = field(default_factory=dict)
+
+
+@dataclass
+class ImportSummary:
+    zips_processed: int = 0
+    zips_skipped: int = 0
+    zips_deleted: int = 0
+    media_added: int = 0
+    media_deduplicated: int = 0
+    sidecars_associated: int = 0
+    sidecars_pending: int = 0
+    errors: int = 0
+    imported_files: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ImportContext:
+    config: ImportConfig
+    state: ImportState
+    summary: ImportSummary
+
+
+def extract_series_id(zip_path: Path) -> str:
+    match = SERIES_RE.match(zip_path.name)
+    if match is not None:
+        return match.group(1)
+    return zip_path.stem
+
+
+def normalize_archive_path(raw_name: str) -> str | None:
+    cleaned = unicodedata.normalize("NFC", raw_name.replace("\\", "/")).lstrip("/")
+    if not cleaned or cleaned.endswith("/"):
+        return None
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def make_scoped_key(series_id: str, logical_path: str) -> str:
+    return f"{series_id}::{logical_path}"
+
+
+def resolve_sidecar_target_path(sidecar_path: str) -> str | None:
+    if not sidecar_path.lower().endswith(".json"):
+        return None
+    directory, filename = (
+        sidecar_path.rsplit("/", 1) if "/" in sidecar_path else ("", sidecar_path)
+    )
+    if filename.lower() == "metadata.json":
+        return None
+    stem = filename[:-5]
+    counter = ""
+    counter_match = COUNTER_RE.search(stem)
+    if counter_match is not None:
+        counter = counter_match.group(0)
+        stem = stem[: counter_match.start()]
+    for idx in range(len(SUPPLEMENTAL_SUFFIX), 0, -1):
+        prefix = SUPPLEMENTAL_SUFFIX[:idx]
+        if stem.endswith(prefix):
+            candidate = stem[: -len(prefix)]
+            if "." in candidate:
+                stem = candidate
+                break
+    if counter and "." in stem:
+        base, ext = stem.rsplit(".", 1)
+        target_name = f"{base}{counter}.{ext}"
+    else:
+        target_name = f"{stem}{counter}"
+    if not target_name or "." not in target_name:
+        return None
+    return f"{directory}/{target_name}" if directory else target_name
+
+
+def is_takeout_media_json(raw_bytes: bytes) -> bool:
+    if not raw_bytes or len(raw_bytes) > TAKEOUT_JSON_MAX_BYTES:
+        return False
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("photoTakenTime"), dict)
+
+
+def load_state(state_file: Path) -> ImportState:
+    if not state_file.exists():
+        return ImportState()
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return ImportState()
+    return ImportState(
+        completed_zips={
+            k: ZipCheckpoint(**v) for k, v in raw.get("completed_zips", {}).items()
+        },
+        payloads={k: PayloadRecord(**v) for k, v in raw.get("payloads", {}).items()},
+        source_paths={
+            k: SourcePathRecord(**v) for k, v in raw.get("source_paths", {}).items()
+        },
+        sidecars={k: SidecarRecord(**v) for k, v in raw.get("sidecars", {}).items()},
+        pending_sidecars={
+            k: PendingSidecar(**v) for k, v in raw.get("pending_sidecars", {}).items()
+        },
+    )
+
+
+def save_state(state_file: Path, state: ImportState) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "completed_zips": {k: vars(v) for k, v in state.completed_zips.items()},
+        "payloads": {k: vars(v) for k, v in state.payloads.items()},
+        "source_paths": {k: vars(v) for k, v in state.source_paths.items()},
+        "sidecars": {k: vars(v) for k, v in state.sidecars.items()},
+        "pending_sidecars": {k: vars(v) for k, v in state.pending_sidecars.items()},
+    }
+    tmp_path = state_file.with_name(f"{state_file.name}.tmp.{os.getpid()}")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, state_file)
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    try:
+        with part.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(part, dest)
+    except OSError:
+        if part.exists():
+            part.unlink()
+        raise
+
+
+def atomic_move_temp_file(src_temp: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    try:
+        with src_temp.open("rb") as src, part.open("wb") as dst:
+            while True:
+                chunk = src.read(COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(part, dest)
+    except OSError:
+        if part.exists():
+            part.unlink()
+        raise
+
+
+def compute_media_dest(
+    config: ImportConfig,
+    sha256: str,
+    ext: str,
+    logical_path: str,
+) -> Path:
+    if config.layout == "relative":
+        return config.dest_root / logical_path
+    shard = sha256[:3].upper()
+    return config.dest_root / shard / f"{sha256}{ext}"
+
+
+def stream_zip_entry(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+) -> tuple[str, int, bytes | None, Path | None]:
+    digest = hashlib.sha256()
+    if info.file_size <= IN_MEMORY_LIMIT_BYTES:
+        with zf.open(info, "r") as stream:
+            data = stream.read()
+        digest.update(data)
+        return digest.hexdigest().upper(), len(data), data, None
+    fd, tmp_name = tempfile.mkstemp(prefix="lp_takeout_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out, zf.open(info, "r") as stream:
+            while True:
+                chunk = stream.read(COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+                total += len(chunk)
+        return digest.hexdigest().upper(), total, None, tmp_path
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def write_sidecar_for_payload(
+    config: ImportConfig,
+    payload_dest: Path,
+    raw_bytes: bytes,
+) -> Path:
+    sidecar_dest = Path(f"{payload_dest}.json")
+    if not config.dry_run and not sidecar_dest.exists():
+        atomic_write_bytes(sidecar_dest, raw_bytes)
+    return sidecar_dest
+
+
+def reconcile_pending_sidecar(
+    ctx: ImportContext,
+    scoped_target: str,
+    source_rec: SourcePathRecord,
+) -> None:
+    pending = ctx.state.pending_sidecars.pop(scoped_target, None)
+    if pending is None:
+        return
+    scoped_sidecar = make_scoped_key(pending.series_id, pending.sidecar_path)
+    if scoped_sidecar in ctx.state.sidecars:
+        return
+    sidecar_dest = write_sidecar_for_payload(
+        ctx.config,
+        Path(source_rec.dest_path),
+        pending.content_json.encode("utf-8"),
+    )
+    ctx.state.sidecars[scoped_sidecar] = SidecarRecord(
+        series_id=pending.series_id,
+        sidecar_path=pending.sidecar_path,
+        target_path=pending.target_path,
+        sha256=source_rec.sha256,
+        dest_path=str(sidecar_dest),
+    )
+    ctx.summary.sidecars_associated += 1
+
+
+def process_media_entry(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    series_id: str,
+    logical_path: str,
+    ctx: ImportContext,
+) -> None:
+    ext = Path(logical_path).suffix.lower()
+    sha256, size, mem_bytes, tmp_path = stream_zip_entry(zf, info)
+    try:
+        if size == 0:
+            return
+        existing = ctx.state.payloads.get(sha256)
+        if existing is not None:
+            dest_path = Path(existing.dest_path)
+            ctx.summary.media_deduplicated += 1
+        else:
+            dest_path = compute_media_dest(ctx.config, sha256, ext, logical_path)
+            if not ctx.config.dry_run and not dest_path.exists():
+                if mem_bytes is not None:
+                    atomic_write_bytes(dest_path, mem_bytes)
+                elif tmp_path is not None:
+                    atomic_move_temp_file(tmp_path, dest_path)
+            ctx.state.payloads[sha256] = PayloadRecord(
+                sha256=sha256,
+                dest_path=str(dest_path),
+                extension=ext,
+                size=size,
+            )
+            ctx.summary.media_added += 1
+            ctx.summary.imported_files.append(str(dest_path))
+
+        scoped_path = make_scoped_key(series_id, logical_path)
+        source_rec = ctx.state.source_paths.get(scoped_path)
+        if source_rec is None:
+            source_rec = SourcePathRecord(
+                series_id=series_id,
+                logical_path=logical_path,
+                sha256=sha256,
+                dest_path=str(dest_path),
+            )
+            ctx.state.source_paths[scoped_path] = source_rec
+        reconcile_pending_sidecar(ctx, scoped_path, source_rec)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+
+
+def process_sidecar_entry(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    series_id: str,
+    logical_path: str,
+    ctx: ImportContext,
+) -> None:
+    if not ctx.config.keep_json or info.file_size > TAKEOUT_JSON_MAX_BYTES:
+        return
+    target_path = resolve_sidecar_target_path(logical_path)
+    if target_path is None:
+        return
+    scoped_sidecar = make_scoped_key(series_id, logical_path)
+    if scoped_sidecar in ctx.state.sidecars:
+        return
+    with zf.open(info, "r") as stream:
+        raw_bytes = stream.read()
+    if not is_takeout_media_json(raw_bytes):
+        return
+    scoped_target = make_scoped_key(series_id, target_path)
+    source_rec = ctx.state.source_paths.get(scoped_target)
+    if source_rec is None:
+        if scoped_target not in ctx.state.pending_sidecars:
+            ctx.state.pending_sidecars[scoped_target] = PendingSidecar(
+                series_id=series_id,
+                sidecar_path=logical_path,
+                target_path=target_path,
+                content_json=raw_bytes.decode("utf-8"),
+            )
+            ctx.summary.sidecars_pending += 1
+        return
+    sidecar_dest = write_sidecar_for_payload(
+        ctx.config,
+        Path(source_rec.dest_path),
+        raw_bytes,
+    )
+    ctx.state.sidecars[scoped_sidecar] = SidecarRecord(
+        series_id=series_id,
+        sidecar_path=logical_path,
+        target_path=target_path,
+        sha256=source_rec.sha256,
+        dest_path=str(sidecar_dest),
+    )
+    ctx.summary.sidecars_associated += 1
+
+
+def should_skip_zip(
+    zip_path: Path,
+    state: ImportState,
+    config: ImportConfig,
+) -> bool:
+    if config.force_replay:
+        return False
+    checkpoint = state.completed_zips.get(zip_path.name)
+    if checkpoint is None or checkpoint.errors != 0:
+        return False
+    stat = zip_path.stat()
+    return checkpoint.size == stat.st_size and checkpoint.mtime_ns == stat.st_mtime_ns
+
+
+def process_single_zip(
+    zip_path: Path,
+    config: ImportConfig,
+    state: ImportState,
+    summary: ImportSummary,
+) -> None:
+    if should_skip_zip(zip_path, state, config):
+        summary.zips_skipped += 1
+        return
+
+    series_id = extract_series_id(zip_path)
+    stat = zip_path.stat()
+    zip_errors = 0
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            entries = zf.infolist()
+            media_entries: list[tuple[zipfile.ZipInfo, str]] = []
+            sidecar_entries: list[tuple[zipfile.ZipInfo, str]] = []
+            for info in entries:
+                logical_path = normalize_archive_path(info.filename)
+                if logical_path is None:
+                    continue
+                ext = Path(logical_path).suffix.lower()
+                if ext == ".json":
+                    sidecar_entries.append((info, logical_path))
+                elif ext in MEDIA_EXTENSIONS:
+                    media_entries.append((info, logical_path))
+
+            ctx = ImportContext(config=config, state=state, summary=summary)
+            for info, logical_path in media_entries:
+                try:
+                    process_media_entry(zf, info, series_id, logical_path, ctx)
+                except (OSError, zipfile.BadZipFile) as exc:
+                    zip_errors += 1
+                    summary.errors += 1
+                    logger.warning(
+                        "takeout import skipped unreadable media entry: %s", exc
+                    )
+
+            for info, logical_path in sidecar_entries:
+                try:
+                    process_sidecar_entry(zf, info, series_id, logical_path, ctx)
+                except (OSError, zipfile.BadZipFile) as exc:
+                    zip_errors += 1
+                    summary.errors += 1
+                    logger.warning(
+                        "takeout import skipped unreadable sidecar entry: %s", exc
+                    )
+    except (OSError, zipfile.BadZipFile) as exc:
+        zip_errors += 1
+        summary.errors += 1
+        logger.warning("takeout import failed to open archive: %s", exc)
+
+    deleted = False
+    if (
+        zip_errors == 0
+        and config.delete_processed_zips
+        and not config.dry_run
+        and zip_path.suffix.lower() == ".zip"
+        and zip_path.is_file()
+    ):
+        zip_path.unlink()
+        deleted = True
+        summary.zips_deleted += 1
+
+    state.completed_zips[zip_path.name] = ZipCheckpoint(
+        name=zip_path.name,
+        size=stat.st_size,
+        mtime_ns=stat.st_mtime_ns,
+        errors=zip_errors,
+        deleted=deleted,
+    )
+    summary.zips_processed += 1
+    if not config.dry_run:
+        save_state(config.state_file, state)
+
+
+def import_takeout_zips(
+    zip_paths: list[Path],
+    config: ImportConfig,
+) -> tuple[ImportSummary, ImportState]:
+    state = load_state(config.state_file)
+    summary = ImportSummary()
+    for zip_path in sorted(zip_paths):
+        process_single_zip(zip_path, config, state, summary)
+    summary.sidecars_pending = len(state.pending_sidecars)
+    logger.info(
+        "takeout import finished: zips=%s skipped=%s added=%s dedup=%s sidecars=%s pending=%s errors=%s",
+        summary.zips_processed,
+        summary.zips_skipped,
+        summary.media_added,
+        summary.media_deduplicated,
+        summary.sidecars_associated,
+        summary.sidecars_pending,
+        summary.errors,
+    )
+    return summary, state

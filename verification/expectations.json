@@ -13967,6 +13967,20 @@
         "name": "FilesGo"
       },
       "mutation": "A task whose job had ended returns without removing its folder, and a cancel that takes the task off the queue keeps it: a rendered movie stays in protected_media until the movie is exported again or deleted"
+    },
+    {
+      "spec": "metadata/TakeoutZipImport.tla",
+      "config": "metadata/TakeoutZipImport.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "metadata/TakeoutZipImport.tla",
+      "config": "metadata/TakeoutZipImportBasenameCollision.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "SidecarsMatchTargetDigest"
+      },
+      "mutation": "Keying sidecar lookup by basename instead of (export series, logical path) lets C's payload overwrite A's lookup entry so A's sidecar binds to C's digest"
     }
   ]
 }
