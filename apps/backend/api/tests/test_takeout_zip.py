@@ -4,8 +4,12 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from api.metadata.takeout_zip import (
     ImportConfig,
+    ImportState,
+    LayoutMode,
     extract_series_id,
     import_takeout_zips,
     load_state,
@@ -37,12 +41,7 @@ def write_zip64(zip_path: Path, entries: dict[str, bytes]) -> Path:
     return zip_path
 
 
-def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> None:
-    src_dir = tmp_path / "takeout"
-    src_dir.mkdir()
-    dest_dir = tmp_path / "library"
-    state_file = tmp_path / "state.json"
-
+def build_cross_archive_zips(src_dir: Path) -> tuple[Path, Path]:
     zip_001 = write_zip64(
         src_dir / "takeout-20261229T000000Z-001.zip",
         {
@@ -54,7 +53,6 @@ def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> 
             "Takeout/Google Photos/Other Folder/IMG_001.png": TINY_PNG_C,
         },
     )
-
     zip_002 = write_zip64(
         src_dir / "takeout-20261229T000000Z-002.zip",
         {
@@ -67,7 +65,50 @@ def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> 
             ),
         },
     )
+    return zip_001, zip_002
 
+
+def assert_cross_archive_sidecar_contents(state: ImportState) -> None:
+    assert len(state.payloads) == 3
+    assert len(state.source_paths) == 4
+    assert len(state.sidecars) == 3
+    assert len(state.pending_sidecars) == 0
+    assert len({rec.dest_path for rec in state.sidecars.values()}) == 3
+
+    a_year_sidecar = state.sidecars[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Photos from 2026/IMG_001.png.supplemental-metadata.json"
+    ]
+    a_album_sidecar = state.sidecars[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Album Trip/VACATION_A.png.supplemental-metadata.json"
+    ]
+    b_sidecar = state.sidecars[
+        "takeout-20261229T000000Z::Takeout/Google Photos/Photos from 2026/IMG_002.png.supplemental-metadata.json"
+    ]
+    assert (
+        json.loads(Path(a_year_sidecar.dest_path).read_text(encoding="utf-8"))[
+            "description"
+        ]
+        == "Alpha in year folder"
+    )
+    assert (
+        json.loads(Path(a_album_sidecar.dest_path).read_text(encoding="utf-8"))[
+            "description"
+        ]
+        == "Alpha in album"
+    )
+    assert (
+        json.loads(Path(b_sidecar.dest_path).read_text(encoding="utf-8"))["description"]
+        == "Bravo delayed sidecar"
+    )
+    assert a_year_sidecar.dest_path != a_album_sidecar.dest_path
+
+
+def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+    zip_001, zip_002 = build_cross_archive_zips(src_dir)
     config = ImportConfig(dest_root=dest_dir, state_file=state_file, layout="shard")
 
     summary_1, state_1 = import_takeout_zips([zip_001], config)
@@ -89,20 +130,9 @@ def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> 
     assert summary_2.media_added == 0
     assert summary_2.media_deduplicated == 1
     assert summary_2.sidecars_associated == 2
+    assert summary_2.sidecar_conflicts == 1
     assert summary_2.errors == 0
-    assert len(state_2.payloads) == 3
-    assert len(state_2.source_paths) == 4
-    assert len(state_2.sidecars) == 3
-    assert len(state_2.pending_sidecars) == 0
-
-    b_record = state_2.source_paths[
-        "takeout-20261229T000000Z::Takeout/Google Photos/Photos from 2026/IMG_002.png"
-    ]
-    b_sidecar_file = Path(f"{b_record.dest_path}.json")
-    assert b_sidecar_file.exists()
-    assert json.loads(b_sidecar_file.read_text(encoding="utf-8"))["description"] == (
-        "Bravo delayed sidecar"
-    )
+    assert_cross_archive_sidecar_contents(state_2)
 
     a_year = state_2.source_paths[
         "takeout-20261229T000000Z::Takeout/Google Photos/Photos from 2026/IMG_001.png"
@@ -118,6 +148,10 @@ def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> 
     assert c_other.sha256 != a_year.sha256
     assert c_other.dest_path != a_year.dest_path
 
+    state_before_replay = state_file.read_bytes()
+    sidecar_bytes_before_replay = {
+        key: Path(rec.dest_path).read_bytes() for key, rec in state_2.sidecars.items()
+    }
     replay_config = ImportConfig(
         dest_root=dest_dir,
         state_file=state_file,
@@ -128,10 +162,70 @@ def test_cross_archive_restart_replay_and_basename_collision(tmp_path: Path) -> 
     assert summary_replay.errors == 0
     assert summary_replay.media_added == 0
     assert summary_replay.sidecars_associated == 0
-    assert len(state_replay.payloads) == 3
-    assert len(state_replay.source_paths) == 4
-    assert len(state_replay.sidecars) == 3
-    assert len(state_replay.pending_sidecars) == 0
+    assert summary_replay.sidecar_conflicts == 0
+    assert_cross_archive_sidecar_contents(state_replay)
+    assert state_file.read_bytes() == state_before_replay
+    assert {
+        key: Path(rec.dest_path).read_bytes()
+        for key, rec in state_replay.sidecars.items()
+    } == sidecar_bytes_before_replay
+
+
+@pytest.mark.parametrize("layout", ["shard", "relative"])
+def test_differing_sidecars_preserved_in_reverse_order(
+    tmp_path: Path, layout: LayoutMode
+) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+    zip_001, zip_002 = build_cross_archive_zips(src_dir)
+
+    config = ImportConfig(dest_root=dest_dir, state_file=state_file, layout=layout)
+    summary_first, state_first = import_takeout_zips([zip_002], config)
+    assert summary_first.media_added == 1
+    assert summary_first.sidecars_associated == 1
+    assert summary_first.sidecars_pending == 1
+    assert summary_first.sidecar_conflicts == 0
+    assert len(state_first.pending_sidecars) == 1
+
+    summary_second, state_second = import_takeout_zips([zip_001], config)
+    assert summary_second.media_added == 2
+    assert summary_second.media_deduplicated == 1
+    assert summary_second.sidecars_associated == 2
+    assert summary_second.sidecar_conflicts == 1
+    assert summary_second.sidecars_pending == 0
+    assert_cross_archive_sidecar_contents(state_second)
+
+
+def test_identical_sidecars_for_shared_payload_do_not_conflict(tmp_path: Path) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+    same_json = make_takeout_json("IMG_001.png", 1767000001, "Identical description")
+
+    zip_001 = write_zip64(
+        src_dir / "takeout-20261229T050000Z-001.zip",
+        {
+            "Takeout/Google Photos/Photos from 2026/IMG_001.png": TINY_PNG_A,
+            "Takeout/Google Photos/Photos from 2026/IMG_001.png.json": same_json,
+        },
+    )
+    zip_002 = write_zip64(
+        src_dir / "takeout-20261229T050000Z-002.zip",
+        {
+            "Takeout/Google Photos/Album Trip/COPY_001.png": TINY_PNG_A,
+            "Takeout/Google Photos/Album Trip/COPY_001.png.json": same_json,
+        },
+    )
+
+    config = ImportConfig(dest_root=dest_dir, state_file=state_file, layout="shard")
+    summary, state = import_takeout_zips([zip_001, zip_002], config)
+    assert summary.sidecar_conflicts == 0
+    assert summary.sidecars_associated == 2
+    assert len({rec.dest_path for rec in state.sidecars.values()}) == 1
+    assert not (dest_dir / ".takeout_sidecars").exists()
 
 
 def test_sidecar_arriving_before_media_reconciles_after_restart(tmp_path: Path) -> None:

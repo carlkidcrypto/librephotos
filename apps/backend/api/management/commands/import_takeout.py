@@ -63,7 +63,7 @@ class Command(BaseCommand):
             f"(skipped={summary.zips_skipped}, deleted={summary.zips_deleted}, "
             f"added={summary.media_added}, dedup={summary.media_deduplicated}, "
             f"sidecars={summary.sidecars_associated}, pending={summary.sidecars_pending}, "
-            f"errors={summary.errors})."
+            f"conflicts={summary.sidecar_conflicts}, errors={summary.errors})."
         )
         if options["scan"] and summary.imported_files and not config.dry_run:
             username: str = options["user"]

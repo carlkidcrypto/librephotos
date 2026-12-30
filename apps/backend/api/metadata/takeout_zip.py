@@ -144,6 +144,7 @@ class ImportSummary:
     media_deduplicated: int = 0
     sidecars_associated: int = 0
     sidecars_pending: int = 0
+    sidecar_conflicts: int = 0
     errors: int = 0
     imported_files: list[str] = field(default_factory=list)
 
@@ -434,10 +435,13 @@ def stream_zip_entry(
 def write_sidecar_for_payload(
     ctx: ImportContext,
     payload_dest: Path,
+    scoped_sidecar: str,
     raw_bytes: bytes,
-) -> Path:
+) -> tuple[Path, bool]:
     sidecar_dest = Path(f"{payload_dest}.json")
-    if not ctx.config.dry_run and not sidecar_dest.exists():
+    if ctx.config.dry_run:
+        return sidecar_dest, False
+    if not sidecar_dest.exists():
         atomic_write_bytes(
             sidecar_dest,
             raw_bytes,
@@ -445,7 +449,20 @@ def write_sidecar_for_payload(
             created_dirs=ctx.created_dirs,
             dest_root_resolved=ctx.dest_root_resolved,
         )
-    return sidecar_dest
+        return sidecar_dest, False
+    if sidecar_dest.read_bytes() == raw_bytes:
+        return sidecar_dest, False
+    alt_key = hashlib.sha256(scoped_sidecar.encode("utf-8")).hexdigest()[:16]
+    alt_dest = ctx.config.dest_root / ".takeout_sidecars" / f"{alt_key}.json"
+    if not alt_dest.exists():
+        atomic_write_bytes(
+            alt_dest,
+            raw_bytes,
+            fsync_file=ctx.config.fsync_files,
+            created_dirs=ctx.created_dirs,
+            dest_root_resolved=ctx.dest_root_resolved,
+        )
+    return alt_dest, True
 
 
 def reconcile_pending_sidecar(
@@ -459,11 +476,18 @@ def reconcile_pending_sidecar(
     scoped_sidecar = make_scoped_key(pending.series_id, pending.sidecar_path)
     if scoped_sidecar in ctx.state.sidecars:
         return
-    sidecar_dest = write_sidecar_for_payload(
+    sidecar_dest, conflict = write_sidecar_for_payload(
         ctx,
         Path(source_rec.dest_path),
+        scoped_sidecar,
         pending.content_json.encode("utf-8"),
     )
+    if conflict:
+        ctx.summary.sidecar_conflicts += 1
+        logger.warning(
+            "takeout import preserved differing sidecar for shared payload: %s",
+            sidecar_dest.name,
+        )
     ctx.state.sidecars[scoped_sidecar] = SidecarRecord(
         series_id=pending.series_id,
         sidecar_path=pending.sidecar_path,
@@ -574,11 +598,18 @@ def process_sidecar_entry(
             ctx.pending_sidecar_bytes += len(raw_bytes)
             ctx.summary.sidecars_pending += 1
         return
-    sidecar_dest = write_sidecar_for_payload(
+    sidecar_dest, conflict = write_sidecar_for_payload(
         ctx,
         Path(source_rec.dest_path),
+        scoped_sidecar,
         raw_bytes,
     )
+    if conflict:
+        ctx.summary.sidecar_conflicts += 1
+        logger.warning(
+            "takeout import preserved differing sidecar for shared payload: %s",
+            sidecar_dest.name,
+        )
     ctx.state.sidecars[scoped_sidecar] = SidecarRecord(
         series_id=series_id,
         sidecar_path=logical_path,
@@ -717,13 +748,14 @@ def import_takeout_zips(
         process_single_zip(zip_path, config, state, summary)
     summary.sidecars_pending = len(state.pending_sidecars)
     logger.info(
-        "takeout import finished: zips=%s skipped=%s added=%s dedup=%s sidecars=%s pending=%s errors=%s",
+        "takeout import finished: zips=%s skipped=%s added=%s dedup=%s sidecars=%s pending=%s conflicts=%s errors=%s",
         summary.zips_processed,
         summary.zips_skipped,
         summary.media_added,
         summary.media_deduplicated,
         summary.sidecars_associated,
         summary.sidecars_pending,
+        summary.sidecar_conflicts,
         summary.errors,
     )
     return summary, state

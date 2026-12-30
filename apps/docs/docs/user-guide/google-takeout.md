@@ -48,7 +48,9 @@ python manage.py import_takeout \
   from `(export series, logical path)` associations. When a photo is in `-001.zip` and its JSON
   sidecar arrives in `-002.zip` (even after a restart), the importer still associates the sidecar
   with the stored photo, keeps same-basename files in different folders separate, and stays
-  idempotent on replay.
+  idempotent on replay. When deduplicated copies of the same media carry differing JSON metadata,
+  the canonical `<photo>.json` stays adjacent for the scanner while differing originals are
+  preserved under `.takeout_sidecars/` and counted in `conflicts`.
 - **Layouts**: `--layout shard` stores files under 3-character SHA-256 prefix folders (`000`–`FFF`);
   `--layout relative` preserves the archive folder structure.
 - **Optional cleanup**: Passing `--delete-processed-zips` deletes a source `.zip` only after it
