@@ -3,10 +3,14 @@ import {
   Alert,
   Autocomplete,
   Badge,
+  Box,
   Button,
+  Code,
   Collapse,
   FileButton,
   Group,
+  Modal,
+  Paper,
   Progress,
   Radio,
   Stack,
@@ -22,20 +26,24 @@ import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconEye,
   IconFileZip,
   IconFolder,
   IconQuestionMark,
   IconRefresh,
   IconUpload,
+  IconX,
 } from "@tabler/icons-react";
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { queryClient } from "../../api_client/api";
 import {
   TAKEOUT_UPLOAD_SUBDIR,
   takeoutKeys,
   uploadTakeoutZipChunked,
+  useDeleteStagedTakeoutZipMutation,
   useStartTakeoutImportMutation,
+  useTakeoutConflictsQuery,
   useTakeoutStatusQuery,
   type TakeoutLayout,
 } from "../../api_client/takeout/hooks";
@@ -75,14 +83,21 @@ export function GoogleTakeoutCard({
   const [forceReplay, setForceReplay] = useState(false);
   const [helpOpen, { toggle: toggleHelp }] = useDisclosure(false);
   const [advancedOpen, { toggle: toggleAdvanced }] = useDisclosure(false);
+  const [conflictsOpen, { open: openConflicts, close: closeConflicts }] = useDisclosure(false);
+  const [confirmDeleteOpen, { open: openConfirmDelete, close: closeConfirmDelete }] =
+    useDisclosure(false);
+  const [dragActive, setDragActive] = useState(false);
   const [uploadingFile, setUploadingFile] = useState<string | null>(null);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [lastQueuedMessage, setLastQueuedMessage] = useState<string | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   const activeSourceSubdir = mode === "upload" ? TAKEOUT_UPLOAD_SUBDIR : serverSubdir;
   const statusQuery = useTakeoutStatusQuery(activeSourceSubdir, destSubdir, hasScanDirectory);
+  const conflictsQuery = useTakeoutConflictsQuery(destSubdir, conflictsOpen && hasScanDirectory);
   const startImport = useStartTakeoutImportMutation();
+  const deleteStagedZip = useDeleteStagedTakeoutZipMutation();
   const queue = useJobQueue();
 
   const runningTakeoutJob =
@@ -106,11 +121,14 @@ export function GoogleTakeoutCard({
       return;
     }
     setUploadError(null);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     try {
       for (const file of zipFiles) {
+        if (controller.signal.aborted) break;
         setUploadingFile(file.name);
         setUploadPercent(0);
-        await uploadTakeoutZipChunked(file, pct => setUploadPercent(pct));
+        await uploadTakeoutZipChunked(file, pct => setUploadPercent(pct), controller.signal);
       }
       await queryClient.invalidateQueries({ queryKey: takeoutKeys.all });
     } catch (error) {
@@ -118,12 +136,14 @@ export function GoogleTakeoutCard({
         error instanceof Error ? error.message : t("jobs.takeout.uploadFailed")
       );
     } finally {
+      uploadAbortRef.current = null;
       setUploadingFile(null);
       setUploadPercent(0);
     }
   };
 
-  const handleStartImport = () => {
+  const executeStartImport = () => {
+    closeConfirmDelete();
     setLastQueuedMessage(null);
     startImport.mutate(
       {
@@ -145,6 +165,14 @@ export function GoogleTakeoutCard({
         },
       }
     );
+  };
+
+  const handleImportClick = () => {
+    if (deleteProcessedZips) {
+      openConfirmDelete();
+      return;
+    }
+    executeStartImport();
   };
 
   return (
@@ -216,36 +244,76 @@ export function GoogleTakeoutCard({
 
           <Tabs.Panel value="upload" pt="md">
             <Stack gap="sm">
-              <Group>
-                <FileButton
-                  onChange={files => void handleUploadFiles(files)}
-                  accept=".zip,application/zip"
-                  multiple
-                  disabled={uploadingFile !== null || status?.allow_upload === false}
-                >
-                  {props => (
-                    <Button
-                      {...props}
-                      variant="light"
-                      leftSection={<IconUpload size={16} />}
-                      loading={uploadingFile !== null}
-                    >
-                      {t("jobs.takeout.selectZips")}
-                    </Button>
-                  )}
-                </FileButton>
-                <Text fz="xs" c="dimmed">
-                  {t("jobs.takeout.chunkNote", { folder: TAKEOUT_UPLOAD_SUBDIR })}
-                </Text>
-              </Group>
-              {uploadingFile && (
-                <Stack gap={4}>
-                  <Text fz="sm">
-                    {t("jobs.takeout.uploadingFile", {
-                      name: uploadingFile,
-                      percent: uploadPercent,
-                    })}
+              <Box
+                p="lg"
+                style={{
+                  border: `2px dashed var(--mantine-color-${dragActive ? "blue-5" : "gray-4"})`,
+                  borderRadius: "var(--mantine-radius-md)",
+                  textAlign: "center",
+                  backgroundColor: dragActive
+                    ? "var(--mantine-color-blue-light)"
+                    : "transparent",
+                  transition: "border-color 120ms ease, background-color 120ms ease",
+                }}
+                onDragOver={event => {
+                  event.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={event => {
+                  event.preventDefault();
+                  setDragActive(false);
+                  if (uploadingFile !== null || status?.allow_upload === false) return;
+                  void handleUploadFiles(Array.from(event.dataTransfer.files));
+                }}
+              >
+                <Stack align="center" gap="xs">
+                  <IconUpload size={26} opacity={0.75} />
+                  <Text fz="sm" fw={500}>
+                    {t("jobs.takeout.dropzoneTitle")}
                   </Text>
+                  <Text fz="xs" c="dimmed">
+                    {t("jobs.takeout.dropzoneHint", { folder: TAKEOUT_UPLOAD_SUBDIR })}
+                  </Text>
+                  <FileButton
+                    onChange={files => void handleUploadFiles(files)}
+                    accept=".zip,application/zip"
+                    multiple
+                    disabled={uploadingFile !== null || status?.allow_upload === false}
+                  >
+                    {props => (
+                      <Button
+                        {...props}
+                        mt={4}
+                        size="xs"
+                        variant="light"
+                        leftSection={<IconUpload size={14} />}
+                        loading={uploadingFile !== null}
+                      >
+                        {t("jobs.takeout.selectZips")}
+                      </Button>
+                    )}
+                  </FileButton>
+                </Stack>
+              </Box>
+              {uploadingFile && (
+                <Stack gap={6}>
+                  <Group justify="space-between" align="center">
+                    <Text fz="sm">
+                      {t("jobs.takeout.uploadingFile", {
+                        name: uploadingFile,
+                        percent: uploadPercent,
+                      })}
+                    </Text>
+                    <Button
+                      size="xs"
+                      variant="subtle"
+                      color="red"
+                      onClick={() => uploadAbortRef.current?.abort()}
+                    >
+                      {t("jobs.takeout.cancelUpload")}
+                    </Button>
+                  </Group>
                   <Progress value={uploadPercent} animated />
                 </Stack>
               )}
@@ -298,6 +366,21 @@ export function GoogleTakeoutCard({
                     size="sm"
                     variant={item.completed ? "filled" : "outline"}
                     color={item.errors > 0 ? "red" : item.completed ? "teal" : "blue"}
+                    rightSection={
+                      mode === "upload" ? (
+                        <ActionIcon
+                          size={14}
+                          variant="transparent"
+                          color="inherit"
+                          aria-label={t("jobs.takeout.deleteStagedAria", {
+                            name: item.name,
+                          })}
+                          onClick={() => deleteStagedZip.mutate(item.name)}
+                        >
+                          <IconX size={10} />
+                        </ActionIcon>
+                      ) : undefined
+                    }
                   >
                     {item.name} ({formatBytes(item.size_bytes)})
                   </Badge>
@@ -424,11 +507,22 @@ export function GoogleTakeoutCard({
             </Alert>
             {lastJob.sidecar_conflicts > 0 && (
               <Alert color="orange" variant="light" icon={<IconAlertTriangle size={16} />}>
-                <Text fz="sm">
-                  {t("jobs.takeout.conflictsNotice", {
-                    count: lastJob.sidecar_conflicts,
-                  })}
-                </Text>
+                <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                  <Text fz="sm">
+                    {t("jobs.takeout.conflictsNotice", {
+                      count: lastJob.sidecar_conflicts,
+                    })}
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="light"
+                    color="orange"
+                    leftSection={<IconEye size={14} />}
+                    onClick={openConflicts}
+                  >
+                    {t("jobs.takeout.viewConflicts")}
+                  </Button>
+                </Group>
               </Alert>
             )}
           </Stack>
@@ -446,13 +540,69 @@ export function GoogleTakeoutCard({
               leftSection={<IconFileZip size={16} />}
               disabled={importDisabledReason !== undefined || uploadingFile !== null}
               loading={startImport.isPending}
-              onClick={handleStartImport}
+              onClick={handleImportClick}
             >
               {t("jobs.takeout.importButton")}
             </Button>
           </DisabledReason>
         </Group>
       </Stack>
+
+      <Modal
+        opened={conflictsOpen}
+        onClose={closeConflicts}
+        title={t("jobs.takeout.conflictsModalTitle")}
+        size="lg"
+      >
+        <Stack gap="sm">
+          {conflictsQuery.data && conflictsQuery.data.conflicts.length > 0 ? (
+            conflictsQuery.data.conflicts.map(item => (
+              <Paper key={item.preserved_file} withBorder p="sm" radius="sm">
+                <Stack gap={6}>
+                  <Group justify="space-between">
+                    <Text fz="xs" fw={600}>
+                      {t("jobs.takeout.sourcePathLabel")}: {item.target_path}
+                    </Text>
+                    <Code>{item.sha256.slice(0, 12)}</Code>
+                  </Group>
+                  <Text fz="xs" c="dimmed">
+                    <strong>{t("jobs.takeout.canonicalLabel")}:</strong>{" "}
+                    {item.canonical_description || item.canonical_title || "—"}
+                  </Text>
+                  <Text fz="xs" c="orange.8">
+                    <strong>{t("jobs.takeout.preservedLabel")}:</strong>{" "}
+                    {item.preserved_description || item.preserved_title || "—"} (
+                    <Code>{item.preserved_file}</Code>)
+                  </Text>
+                </Stack>
+              </Paper>
+            ))
+          ) : (
+            <Text fz="sm" c="dimmed">
+              {t("jobs.takeout.conflictsEmpty")}
+            </Text>
+          )}
+        </Stack>
+      </Modal>
+
+      <Modal
+        opened={confirmDeleteOpen}
+        onClose={closeConfirmDelete}
+        title={t("jobs.takeout.confirmDeleteTitle")}
+        size="md"
+      >
+        <Stack gap="md">
+          <Text fz="sm">{t("jobs.takeout.confirmDeleteBody")}</Text>
+          <Group justify="flex-end">
+            <Button variant="default" onClick={closeConfirmDelete}>
+              {t("jobs.takeout.cancel")}
+            </Button>
+            <Button color="orange" onClick={executeStartImport}>
+              {t("jobs.takeout.confirmDeleteProceed")}
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </SettingsCard>
   );
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -20,6 +21,7 @@ from api.drf.request_user import request_user
 from api.jobs.start import start_job
 from api.jobs.takeout_import import import_takeout_job
 from api.metadata.takeout_zip import (
+    TAKEOUT_JSON_MAX_BYTES,
     ArchiveSecurityError,
     LayoutMode,
     discover_takeout_zips,
@@ -31,6 +33,8 @@ from api.models.user import User
 from api.photos.missing_library import missing_library
 from api.serializers.job import JobStartedResponseSerializer
 from api.serializers.takeout import (
+    TakeoutConflictsResponseSerializer,
+    TakeoutDeleteUploadResponseSerializer,
     TakeoutImportRequestSerializer,
     TakeoutStatusResponseSerializer,
     TakeoutUploadChunkResponseSerializer,
@@ -45,7 +49,31 @@ MAX_UPLOAD_ARCHIVE_BYTES = 50 * 1024 * 1024 * 1024
 MAX_UPLOAD_DIR_FILES = 100
 MAX_STATUS_ARCHIVES = 500
 MAX_AVAILABLE_SUBDIRS = 200
+MAX_CONFLICTS_RESPONSE = 200
 ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
+def _read_sidecar_summary(path: Path, dest_root: Path) -> tuple[str, str]:
+    if not path.exists() or path.is_symlink():
+        return "", ""
+    resolved = path.resolve()
+    if not resolved.is_relative_to(dest_root):
+        return "", ""
+    if resolved.stat().st_size > TAKEOUT_JSON_MAX_BYTES:
+        return "", ""
+    try:
+        parsed = json.loads(resolved.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError:
+        return "", ""
+    if not isinstance(parsed, dict):
+        return "", ""
+    title = str(parsed.get("title", "")) if parsed.get("title") is not None else ""
+    desc = (
+        str(parsed.get("description", ""))
+        if parsed.get("description") is not None
+        else ""
+    )
+    return title, desc
 
 
 def _list_available_subdirs(scan_root: Path) -> list[str]:
@@ -386,3 +414,93 @@ class TakeoutUploadChunkView(APIView):
             "size_bytes": size_bytes,
         }
         return Response(TakeoutUploadChunkResponseSerializer(payload).data)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("filename", OpenApiTypes.STR, required=True)],
+        responses=TakeoutDeleteUploadResponseSerializer,
+    )
+    def delete(self, request: Request) -> Response:
+        user = request_user(request)
+        scan_root = _require_scan_root(user)
+        upload_dir = _resolve_or_400(scan_root, UPLOAD_SUBDIR, allow_empty=False)
+        raw_input = str(request.query_params.get("filename", "")).strip()
+        raw_name = Path(raw_input).name
+        if raw_input != raw_name or not SAFE_ZIP_NAME_RE.fullmatch(raw_name):
+            raise ValidationError(
+                "Filename must be a valid .zip archive name.",
+                code="invalid_filename",
+            )
+        upload_root = upload_dir.resolve()
+        candidate = upload_root / raw_name
+        if candidate.is_symlink():
+            raise ValidationError("Symlink target rejected.", code="invalid_path")
+        if not candidate.resolve().is_relative_to(upload_root):
+            raise ValidationError("Invalid upload target.", code="invalid_path")
+        deleted = False
+        if candidate.is_file():
+            candidate.unlink()
+            deleted = True
+        payload = {"deleted": deleted, "filename": raw_name}
+        return Response(TakeoutDeleteUploadResponseSerializer(payload).data)
+
+
+class TakeoutConflictsView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("dest_subdir", OpenApiTypes.STR, required=False)],
+        responses=TakeoutConflictsResponseSerializer,
+    )
+    def get(self, request: Request) -> Response:
+        user = request_user(request)
+        scan_root = _require_scan_root(user)
+        dest_subdir = _validate_dest_subdir(
+            str(request.query_params.get("dest_subdir", "Takeout"))
+        )
+        dest_dir = _resolve_or_400(scan_root, dest_subdir, allow_empty=False)
+        dest_root = dest_dir.resolve()
+        alt_dir = (dest_root / ".takeout_sidecars").resolve()
+        try:
+            state = load_state(dest_root / ".takeout_import_state.json")
+        except ArchiveSecurityError as exc:
+            raise ValidationError(str(exc), code="invalid_state") from exc
+
+        conflicts: list[dict[str, object]] = []
+        for rec in state.sidecars.values():
+            rec_path = Path(rec.dest_path)
+            if rec_path.is_symlink() or not rec_path.resolve().is_relative_to(alt_dir):
+                continue
+            payload_rec = state.payloads.get(rec.sha256)
+            canonical_path = (
+                Path(f"{payload_rec.dest_path}.json")
+                if payload_rec is not None
+                else Path()
+            )
+            c_title, c_desc = (
+                _read_sidecar_summary(canonical_path, dest_root)
+                if payload_rec is not None
+                else ("", "")
+            )
+            p_title, p_desc = _read_sidecar_summary(rec_path, dest_root)
+            conflicts.append(
+                {
+                    "series_id": rec.series_id,
+                    "sidecar_path": rec.sidecar_path,
+                    "target_path": rec.target_path,
+                    "sha256": rec.sha256,
+                    "canonical_title": c_title,
+                    "preserved_title": p_title,
+                    "canonical_description": c_desc,
+                    "preserved_description": p_desc,
+                    "preserved_file": rec_path.name,
+                }
+            )
+            if len(conflicts) >= MAX_CONFLICTS_RESPONSE:
+                break
+
+        payload = {
+            "dest_subdir": dest_subdir,
+            "count": len(conflicts),
+            "conflicts": conflicts,
+        }
+        return Response(TakeoutConflictsResponseSerializer(payload).data)

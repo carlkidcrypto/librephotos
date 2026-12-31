@@ -70,6 +70,29 @@ export type TakeoutUploadChunkResponse = {
   size_bytes: number;
 };
 
+export type TakeoutConflictItem = {
+  series_id: string;
+  sidecar_path: string;
+  target_path: string;
+  sha256: string;
+  canonical_title: string;
+  preserved_title: string;
+  canonical_description: string;
+  preserved_description: string;
+  preserved_file: string;
+};
+
+export type TakeoutConflictsResponse = {
+  dest_subdir: string;
+  count: number;
+  conflicts: TakeoutConflictItem[];
+};
+
+export type TakeoutDeleteUploadResponse = {
+  deleted: boolean;
+  filename: string;
+};
+
 export const TAKEOUT_UPLOAD_SUBDIR = ".takeout_uploads";
 const CHUNK_SIZE_BYTES = 5 * 1024 * 1024;
 
@@ -77,6 +100,7 @@ export const takeoutKeys = {
   all: ["takeout"] as const,
   status: (sourceSubdir: string, destSubdir: string) =>
     ["takeout", "status", sourceSubdir, destSubdir] as const,
+  conflicts: (destSubdir: string) => ["takeout", "conflicts", destSubdir] as const,
 };
 
 export function useTakeoutStatusQuery(
@@ -110,6 +134,34 @@ export function useStartTakeoutImportMutation() {
   });
 }
 
+export function useTakeoutConflictsQuery(destSubdir: string, enabled: boolean) {
+  return useQuery({
+    queryKey: takeoutKeys.conflicts(destSubdir),
+    queryFn: () => {
+      const params = new URLSearchParams({ dest_subdir: destSubdir });
+      return apiClient.get<TakeoutConflictsResponse>(
+        `/takeout/conflicts/?${params.toString()}`
+      );
+    },
+    enabled: enabled && destSubdir.trim().length > 0,
+    staleTime: 10_000,
+  });
+}
+
+export function useDeleteStagedTakeoutZipMutation() {
+  return useMutation({
+    mutationFn: (filename: string) => {
+      const params = new URLSearchParams({ filename });
+      return apiClient.delete<TakeoutDeleteUploadResponse>(
+        `/takeout/upload/?${params.toString()}`
+      );
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: takeoutKeys.all });
+    },
+  });
+}
+
 function makeUploadId(): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
@@ -118,7 +170,8 @@ function makeUploadId(): string {
 
 export async function uploadTakeoutZipChunked(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
 ): Promise<TakeoutUploadChunkResponse> {
   const headerBytes = new Uint8Array(await file.slice(0, 4).arrayBuffer());
   const isZipHeader =
@@ -134,6 +187,9 @@ export async function uploadTakeoutZipChunked(
   let lastResponse: TakeoutUploadChunkResponse | null = null;
 
   for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+    if (signal?.aborted) {
+      throw new Error("Upload cancelled.");
+    }
     const start = chunkIndex * CHUNK_SIZE_BYTES;
     const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
     const slice = file.slice(start, end);
@@ -149,6 +205,7 @@ export async function uploadTakeoutZipChunked(
       {
         method: "POST",
         body: form,
+        signal,
       }
     );
     if (onProgress) {

@@ -9,8 +9,10 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from api.metadata.takeout_zip import ImportConfig, import_takeout_zips
 from api.models import LongRunningJob, User
 from api.views.takeout import (
+    TakeoutConflictsView,
     TakeoutImportView,
     TakeoutStatusView,
     TakeoutUploadChunkView,
@@ -163,3 +165,50 @@ class TakeoutApiTests(TestCase):
                 self.scan_dir / ".takeout_uploads" / "takeout-20261230T000000Z-001.zip"
             )
             assert final_zip.read_bytes() == zip_bytes
+
+            del_bad = self.factory.delete("/api/takeout/upload/?filename=../escape.zip")
+            force_authenticate(del_bad, user=self.user)
+            assert TakeoutUploadChunkView.as_view()(del_bad).status_code == 400
+
+            del_ok = self.factory.delete(
+                "/api/takeout/upload/?filename=takeout-20261230T000000Z-001.zip"
+            )
+            force_authenticate(del_ok, user=self.user)
+            del_resp = TakeoutUploadChunkView.as_view()(del_ok)
+            assert del_resp.status_code == 200
+            assert del_resp.data["deleted"] is True
+            assert not final_zip.exists()
+
+    def test_conflicts_endpoint_returns_preserved_sidecar_details(self) -> None:
+        dest_dir = self.scan_dir / "Takeout"
+        dest_dir.mkdir()
+        z1 = self.inbox / "takeout-20261230T010000Z-001.zip"
+        z2 = self.inbox / "takeout-20261230T010000Z-002.zip"
+        png = b"\x89PNG\r\n\x1a\nSHARED_BYTES"
+        with zipfile.ZipFile(z1, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Takeout/Google Photos/Photos from 2026/A.png", png)
+            zf.writestr(
+                "Takeout/Google Photos/Photos from 2026/A.png.json",
+                '{"title":"A.png","description":"Year desc","photoTakenTime":{"timestamp":"1767000001"}}',
+            )
+        with zipfile.ZipFile(z2, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Takeout/Google Photos/Album/A_copy.png", png)
+            zf.writestr(
+                "Takeout/Google Photos/Album/A_copy.png.json",
+                '{"title":"A_copy.png","description":"Album desc","photoTakenTime":{"timestamp":"1767000001"}}',
+            )
+        cfg = ImportConfig(
+            dest_root=dest_dir,
+            state_file=dest_dir / ".takeout_import_state.json",
+            layout="shard",
+        )
+        import_takeout_zips([z1, z2], cfg)
+
+        req = self.factory.get("/api/takeout/conflicts/", {"dest_subdir": "Takeout"})
+        force_authenticate(req, user=self.user)
+        resp = TakeoutConflictsView.as_view()(req)
+        assert resp.status_code == 200
+        assert resp.data["count"] == 1
+        item = resp.data["conflicts"][0]
+        assert item["canonical_description"] == "Year desc"
+        assert item["preserved_description"] == "Album desc"

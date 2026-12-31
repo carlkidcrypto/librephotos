@@ -998,6 +998,7 @@ urlpatterns = [
     path("api/takeout/status/", takeout.TakeoutStatusView.as_view()),
     path("api/takeout/import/", takeout.TakeoutImportView.as_view()),
     path("api/takeout/upload/", takeout.TakeoutUploadChunkView.as_view()),
+    path("api/takeout/conflicts/", takeout.TakeoutConflictsView.as_view()),
     # Mobile-v2 delta-sync feeds (doc 04)
     re_path(r"^api/sync/photos/?$", sync.SyncPhotosView.as_view()),
     re_path(r"^api/sync/persons/?$", sync.SyncPersonsView.as_view()),

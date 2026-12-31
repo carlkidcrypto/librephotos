@@ -657,7 +657,21 @@
       "conflictsNotice": "{{count}} differing sidecar preserved in .takeout_sidecars/ (canonical scanner JSON kept intact, no metadata lost).",
       "noScanDirReason": "A scan directory must be configured before importing Google Takeout archives.",
       "noArchivesReason": "No .zip archives found in the selected source folder.",
-      "importButton": "Import Takeout ZIPs"
+      "importButton": "Import Takeout ZIPs",
+      "dropzoneTitle": "Drop Google Takeout .zip archives here, or click to browse",
+      "dropzoneHint": "Resumable 5 MiB chunked upload into {{folder}} · Supports multi-part ZIP64",
+      "cancelUpload": "Cancel upload",
+      "deleteStagedAria": "Remove staged archive {{name}}",
+      "viewConflicts": "Inspect conflicts",
+      "conflictsModalTitle": "Preserved differing sidecars (.takeout_sidecars/)",
+      "conflictsEmpty": "No differing sidecar conflicts recorded for this destination.",
+      "canonicalLabel": "Canonical scanner JSON",
+      "preservedLabel": "Preserved differing JSON",
+      "sourcePathLabel": "Source path",
+      "confirmDeleteTitle": "Delete processed .zip archives?",
+      "confirmDeleteBody": "Each source .zip archive that finishes with zero errors will be permanently deleted from disk. Archives with errors are kept. Continue?",
+      "confirmDeleteProceed": "Import & delete processed ZIPs",
+      "cancel": "Cancel"
     },
     "queuebusy": {
       "reason": "A job is running. Start this one when it has finished.",
