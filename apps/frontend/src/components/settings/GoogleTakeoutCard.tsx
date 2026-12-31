@@ -1,6 +1,7 @@
 import {
   ActionIcon,
   Alert,
+  Autocomplete,
   Badge,
   Button,
   Collapse,
@@ -18,6 +19,7 @@ import {
 import { useDisclosure } from "@mantine/hooks";
 import {
   IconAlertTriangle,
+  IconCheck,
   IconChevronDown,
   IconChevronRight,
   IconFileZip,
@@ -27,6 +29,7 @@ import {
   IconUpload,
 } from "@tabler/icons-react";
 import React, { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { queryClient } from "../../api_client/api";
 import {
   TAKEOUT_UPLOAD_SUBDIR,
@@ -38,6 +41,7 @@ import {
 } from "../../api_client/takeout/hooks";
 import { useJobQueue } from "../../hooks/useJobQueue";
 import { DisabledReason } from "../common/DisabledReason";
+import { CancelJobButton } from "../job/CancelJobButton";
 import { SettingsCard } from "./SettingsCard";
 
 const JOB_IMPORT_TAKEOUT = 42;
@@ -60,6 +64,7 @@ export function GoogleTakeoutCard({
   scanBlocked,
   hasScanDirectory,
 }: GoogleTakeoutCardProps) {
+  const { t } = useTranslation();
   const [mode, setMode] = useState<"server" | "upload">("server");
   const [serverSubdir, setServerSubdir] = useState("TakeoutInbox");
   const [destSubdir, setDestSubdir] = useState("Takeout");
@@ -84,19 +89,20 @@ export function GoogleTakeoutCard({
     queue.busy && queue.job?.job_type === JOB_IMPORT_TAKEOUT ? queue.job : null;
   const status = statusQuery.data;
   const archiveCount = status?.archive_count ?? 0;
+  const lastJob = status?.last_job ?? null;
 
   const importDisabledReason =
     busyReason ??
     (scanBlocked || !hasScanDirectory
-      ? "A scan directory must be configured before importing Google Takeout archives."
+      ? t("jobs.takeout.noScanDirReason")
       : archiveCount === 0
-        ? "No .zip archives found in the selected source folder."
+        ? t("jobs.takeout.noArchivesReason")
         : undefined);
 
   const handleUploadFiles = async (files: File[]) => {
     const zipFiles = files.filter(file => file.name.toLowerCase().endsWith(".zip"));
     if (zipFiles.length === 0) {
-      setUploadError("Please select one or more .zip archives from Google Takeout.");
+      setUploadError(t("jobs.takeout.selectZipError"));
       return;
     }
     setUploadError(null);
@@ -108,7 +114,9 @@ export function GoogleTakeoutCard({
       }
       await queryClient.invalidateQueries({ queryKey: takeoutKeys.all });
     } catch (error) {
-      setUploadError(error instanceof Error ? error.message : "Upload failed.");
+      setUploadError(
+        error instanceof Error ? error.message : t("jobs.takeout.uploadFailed")
+      );
     } finally {
       setUploadingFile(null);
       setUploadPercent(0);
@@ -129,11 +137,11 @@ export function GoogleTakeoutCard({
       },
       {
         onSuccess: result => {
-          if (result.alreadyRunning) {
-            setLastQueuedMessage("A Google Takeout import is already running.");
-          } else {
-            setLastQueuedMessage("Google Takeout import queued in the background.");
-          }
+          setLastQueuedMessage(
+            result.alreadyRunning
+              ? t("jobs.takeout.alreadyRunning")
+              : t("jobs.takeout.queued")
+          );
         },
       }
     );
@@ -145,12 +153,12 @@ export function GoogleTakeoutCard({
         <Group justify="space-between" align="flex-start">
           <Stack gap={2}>
             <Group gap="xs">
-              <Title order={4}>Google Takeout Import</Title>
+              <Title order={4}>{t("jobs.takeout.title")}</Title>
               <ActionIcon
                 radius="xl"
                 variant="light"
                 size="xs"
-                aria-label="Google Takeout import help"
+                aria-label={t("jobs.takeout.helpAria")}
                 aria-expanded={helpOpen}
                 onClick={toggleHelp}
               >
@@ -158,20 +166,14 @@ export function GoogleTakeoutCard({
               </ActionIcon>
             </Group>
             <Text fz="sm" c="dimmed">
-              Stream photos, videos, and metadata directly from multi-part Google Takeout ZIP64
-              archives without unzipping them first.
+              {t("jobs.takeout.subtitle")}
             </Text>
           </Stack>
         </Group>
 
         <Collapse expanded={helpOpen}>
           <Alert variant="light" color="blue">
-            <Text fz="sm">
-              Each media file is hashed with SHA-256 while streaming so overlapping annual exports
-              deduplicate automatically. Cross-archive JSON sidecars are matched by export series
-              and logical path, and differing sidecars for duplicate photos are preserved under{" "}
-              <code>.takeout_sidecars/</code>.
-            </Text>
+            <Text fz="sm">{t("jobs.takeout.helpBody")}</Text>
           </Alert>
         </Collapse>
 
@@ -181,21 +183,23 @@ export function GoogleTakeoutCard({
         >
           <Tabs.List>
             <Tabs.Tab value="server" leftSection={<IconFolder size={16} />}>
-              From Server Folder
+              {t("jobs.takeout.tabServer")}
             </Tabs.Tab>
             <Tabs.Tab value="upload" leftSection={<IconUpload size={16} />}>
-              Upload ZIPs (Browser)
+              {t("jobs.takeout.tabUpload")}
             </Tabs.Tab>
           </Tabs.List>
 
           <Tabs.Panel value="server" pt="md">
             <Stack gap="xs">
               <Group align="flex-end" gap="xs">
-                <TextInput
-                  label="Source subfolder (inside your library)"
-                  description="Place multi-part takeout-*.zip files in this subfolder for zero-copy server-side streaming."
+                <Autocomplete
+                  label={t("jobs.takeout.sourceLabel")}
+                  description={t("jobs.takeout.sourceDescription")}
+                  placeholder={t("jobs.takeout.sourcePlaceholder")}
+                  data={status?.available_subdirs ?? []}
                   value={serverSubdir}
-                  onChange={event => setServerSubdir(event.currentTarget.value)}
+                  onChange={setServerSubdir}
                   style={{ flex: 1 }}
                 />
                 <Button
@@ -204,7 +208,7 @@ export function GoogleTakeoutCard({
                   loading={statusQuery.isFetching}
                   onClick={() => void statusQuery.refetch()}
                 >
-                  Refresh
+                  {t("jobs.takeout.refresh")}
                 </Button>
               </Group>
             </Stack>
@@ -226,18 +230,21 @@ export function GoogleTakeoutCard({
                       leftSection={<IconUpload size={16} />}
                       loading={uploadingFile !== null}
                     >
-                      Select Takeout .zip archives
+                      {t("jobs.takeout.selectZips")}
                     </Button>
                   )}
                 </FileButton>
                 <Text fz="xs" c="dimmed">
-                  Streams in 5 MiB chunks into <code>{TAKEOUT_UPLOAD_SUBDIR}</code>
+                  {t("jobs.takeout.chunkNote", { folder: TAKEOUT_UPLOAD_SUBDIR })}
                 </Text>
               </Group>
               {uploadingFile && (
                 <Stack gap={4}>
                   <Text fz="sm">
-                    Uploading {uploadingFile} ({uploadPercent}%)
+                    {t("jobs.takeout.uploadingFile", {
+                      name: uploadingFile,
+                      percent: uploadPercent,
+                    })}
                   </Text>
                   <Progress value={uploadPercent} animated />
                 </Stack>
@@ -259,23 +266,27 @@ export function GoogleTakeoutCard({
                 color={status.archive_count > 0 ? "blue" : "gray"}
                 leftSection={<IconFileZip size={12} />}
               >
-                {status.archive_count} archive{status.archive_count === 1 ? "" : "s"} (
-                {formatBytes(status.total_size_bytes)})
+                {t("jobs.takeout.archivesBadge", {
+                  count: status.archive_count,
+                  size: formatBytes(status.total_size_bytes),
+                })}
               </Badge>
               <Badge variant="light" color="green">
-                {status.completed_count} completed
+                {t("jobs.takeout.completedBadge", { count: status.completed_count })}
               </Badge>
               <Badge variant="light" color={status.remaining_count > 0 ? "yellow" : "gray"}>
-                {status.remaining_count} remaining
+                {t("jobs.takeout.remainingBadge", { count: status.remaining_count })}
               </Badge>
               {status.payload_count > 0 && (
                 <Badge variant="outline" color="gray">
-                  {status.payload_count} stored payloads
+                  {t("jobs.takeout.payloadsBadge", { count: status.payload_count })}
                 </Badge>
               )}
               {status.pending_sidecars > 0 && (
                 <Badge variant="light" color="orange">
-                  {status.pending_sidecars} pending sidecars
+                  {t("jobs.takeout.pendingSidecarsBadge", {
+                    count: status.pending_sidecars,
+                  })}
                 </Badge>
               )}
             </Group>
@@ -293,7 +304,9 @@ export function GoogleTakeoutCard({
                 ))}
                 {status.archives.length > 8 && (
                   <Text fz="xs" c="dimmed">
-                    +{status.archives.length - 8} more
+                    {t("jobs.takeout.moreArchives", {
+                      count: status.archives.length - 8,
+                    })}
                   </Text>
                 )}
               </Group>
@@ -303,48 +316,42 @@ export function GoogleTakeoutCard({
 
         <Stack gap="sm">
           <Radio.Group
-            label="Storage layout"
+            label={t("jobs.takeout.layoutLabel")}
             value={layout}
             onChange={value => setLayout(value === "relative" ? "relative" : "shard")}
           >
             <Group mt="xs">
-              <Radio
-                value="shard"
-                label="Content-addressed shards (000–FFF, recommended for annual dedup)"
-              />
-              <Radio value="relative" label="Preserve Takeout folders (relative)" />
+              <Radio value="shard" label={t("jobs.takeout.layoutShard")} />
+              <Radio value="relative" label={t("jobs.takeout.layoutRelative")} />
             </Group>
           </Radio.Group>
 
           <TextInput
-            label="Destination subfolder"
+            label={t("jobs.takeout.destLabel")}
             value={destSubdir}
             onChange={event => setDestSubdir(event.currentTarget.value)}
             maw={360}
           />
 
           <Switch
-            label="Keep Google Takeout JSON sidecars (dates, GPS, descriptions)"
+            label={t("jobs.takeout.keepJson")}
             checked={keepJson}
             onChange={event => setKeepJson(event.currentTarget.checked)}
           />
           <Switch
-            label="Scan newly imported photos automatically"
+            label={t("jobs.takeout.scanAfter")}
             checked={scanAfterImport}
             onChange={event => setScanAfterImport(event.currentTarget.checked)}
           />
           <Switch
-            label="Delete each .zip after it finishes with zero errors"
+            label={t("jobs.takeout.deleteProcessed")}
             color="orange"
             checked={deleteProcessedZips}
             onChange={event => setDeleteProcessedZips(event.currentTarget.checked)}
           />
           {deleteProcessedZips && (
             <Alert color="orange" variant="light" icon={<IconAlertTriangle size={16} />}>
-              <Text fz="sm">
-                Processed <code>.zip</code> archives will be permanently deleted once each archive
-                completes with zero errors. Archives with errors are never deleted.
-              </Text>
+              <Text fz="sm">{t("jobs.takeout.deleteWarning")}</Text>
             </Alert>
           )}
 
@@ -358,12 +365,12 @@ export function GoogleTakeoutCard({
               }
               onClick={toggleAdvanced}
             >
-              Advanced
+              {t("jobs.takeout.advanced")}
             </Button>
             <Collapse expanded={advancedOpen}>
               <Switch
                 mt="xs"
-                label="Force replay already-completed archives"
+                label={t("jobs.takeout.forceReplay")}
                 checked={forceReplay}
                 onChange={event => setForceReplay(event.currentTarget.checked)}
               />
@@ -373,11 +380,16 @@ export function GoogleTakeoutCard({
 
         {runningTakeoutJob && (
           <Alert color="blue" variant="light">
-            <Stack gap={4}>
-              <Text fz="sm" fw={500}>
-                Importing Google Takeout archives ({runningTakeoutJob.progress_current ?? 0} of{" "}
-                {runningTakeoutJob.progress_target ?? "?"})
-              </Text>
+            <Stack gap={6}>
+              <Group justify="space-between" align="center">
+                <Text fz="sm" fw={500}>
+                  {t("jobs.takeout.runningProgress", {
+                    current: runningTakeoutJob.progress_current ?? 0,
+                    target: runningTakeoutJob.progress_target ?? "?",
+                  })}
+                </Text>
+                <CancelJobButton job={runningTakeoutJob} />
+              </Group>
               {runningTakeoutJob.progress_target ? (
                 <Progress
                   value={Math.round(
@@ -390,6 +402,36 @@ export function GoogleTakeoutCard({
               ) : null}
             </Stack>
           </Alert>
+        )}
+
+        {lastJob && !runningTakeoutJob && (
+          <Stack gap="xs">
+            <Alert
+              color={lastJob.failed || lastJob.errors > 0 ? "red" : "teal"}
+              variant="light"
+              icon={<IconCheck size={16} />}
+              title={t("jobs.takeout.lastImportTitle")}
+            >
+              <Text fz="sm">
+                {t("jobs.takeout.lastImportStats", {
+                  zips: lastJob.zips_processed,
+                  added: lastJob.media_added,
+                  dedup: lastJob.media_deduplicated,
+                  sidecars: lastJob.sidecars_associated,
+                  errors: lastJob.errors,
+                })}
+              </Text>
+            </Alert>
+            {lastJob.sidecar_conflicts > 0 && (
+              <Alert color="orange" variant="light" icon={<IconAlertTriangle size={16} />}>
+                <Text fz="sm">
+                  {t("jobs.takeout.conflictsNotice", {
+                    count: lastJob.sidecar_conflicts,
+                  })}
+                </Text>
+              </Alert>
+            )}
+          </Stack>
         )}
 
         {lastQueuedMessage && (
@@ -406,7 +448,7 @@ export function GoogleTakeoutCard({
               loading={startImport.isPending}
               onClick={handleStartImport}
             >
-              Import Takeout ZIPs
+              {t("jobs.takeout.importButton")}
             </Button>
           </DisabledReason>
         </Group>

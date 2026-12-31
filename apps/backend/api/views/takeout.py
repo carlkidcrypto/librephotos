@@ -44,7 +44,53 @@ MAX_UPLOAD_CHUNKS = 10_240
 MAX_UPLOAD_ARCHIVE_BYTES = 50 * 1024 * 1024 * 1024
 MAX_UPLOAD_DIR_FILES = 100
 MAX_STATUS_ARCHIVES = 500
+MAX_AVAILABLE_SUBDIRS = 200
 ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
+def _list_available_subdirs(scan_root: Path) -> list[str]:
+    if not scan_root.exists() or not scan_root.is_dir():
+        return []
+    subdirs = sorted(
+        entry.name
+        for entry in scan_root.iterdir()
+        if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith(".")
+    )
+    return subdirs[:MAX_AVAILABLE_SUBDIRS]
+
+
+def _serialize_last_job(user: User) -> dict[str, object] | None:
+    job = (
+        LongRunningJob.objects.filter(
+            started_by=user,
+            job_type=LongRunningJob.JOB_IMPORT_TAKEOUT,
+            finished=True,
+        )
+        .order_by("-finished_at", "-id")
+        .first()
+    )
+    if job is None:
+        return None
+    raw_result = job.result if isinstance(job.result, dict) else {}
+
+    def _int_val(key: str) -> int:
+        val = raw_result.get(key, 0)
+        return int(val) if isinstance(val, int) else 0
+
+    return {
+        "job_id": str(job.job_id),
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+        "failed": bool(job.failed),
+        "zips_processed": _int_val("zips_processed"),
+        "zips_skipped": _int_val("zips_skipped"),
+        "zips_deleted": _int_val("zips_deleted"),
+        "media_added": _int_val("media_added"),
+        "media_deduplicated": _int_val("media_deduplicated"),
+        "sidecars_associated": _int_val("sidecars_associated"),
+        "sidecars_pending": _int_val("sidecars_pending"),
+        "sidecar_conflicts": _int_val("sidecar_conflicts"),
+        "errors": _int_val("errors"),
+    }
 
 
 def _require_scan_root(user: User) -> Path:
@@ -218,6 +264,8 @@ class TakeoutStatusView(APIView):
             "source_paths_count": len(state.source_paths),
             "pending_sidecars": len(state.pending_sidecars),
             "allow_upload": bool(site_config.ALLOW_UPLOAD),
+            "available_subdirs": _list_available_subdirs(scan_root),
+            "last_job": _serialize_last_job(user),
             "archives": archives,
         }
         return Response(TakeoutStatusResponseSerializer(payload).data)

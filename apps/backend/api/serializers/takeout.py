@@ -10,6 +10,21 @@ class TakeoutArchiveItemSerializer(serializers.Serializer[dict[str, object]]):
     errors = serializers.IntegerField()
 
 
+class TakeoutLastJobSerializer(serializers.Serializer[dict[str, object]]):
+    job_id = serializers.CharField()
+    finished_at = serializers.CharField(allow_null=True)
+    failed = serializers.BooleanField()
+    zips_processed = serializers.IntegerField()
+    zips_skipped = serializers.IntegerField()
+    zips_deleted = serializers.IntegerField()
+    media_added = serializers.IntegerField()
+    media_deduplicated = serializers.IntegerField()
+    sidecars_associated = serializers.IntegerField()
+    sidecars_pending = serializers.IntegerField()
+    sidecar_conflicts = serializers.IntegerField()
+    errors = serializers.IntegerField()
+
+
 class TakeoutStatusResponseSerializer(serializers.Serializer[dict[str, object]]):
     source_subdir = serializers.CharField()
     dest_subdir = serializers.CharField()
@@ -22,6 +37,8 @@ class TakeoutStatusResponseSerializer(serializers.Serializer[dict[str, object]])
     source_paths_count = serializers.IntegerField()
     pending_sidecars = serializers.IntegerField()
     allow_upload = serializers.BooleanField()
+    available_subdirs = serializers.ListField(child=serializers.CharField())
+    last_job = TakeoutLastJobSerializer(allow_null=True)
     archives = TakeoutArchiveItemSerializer(many=True)
 
 

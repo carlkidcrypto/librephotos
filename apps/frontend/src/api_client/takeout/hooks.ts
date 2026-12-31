@@ -12,6 +12,21 @@ export type TakeoutArchiveItem = {
   errors: number;
 };
 
+export type TakeoutLastJob = {
+  job_id: string;
+  finished_at: string | null;
+  failed: boolean;
+  zips_processed: number;
+  zips_skipped: number;
+  zips_deleted: number;
+  media_added: number;
+  media_deduplicated: number;
+  sidecars_associated: number;
+  sidecars_pending: number;
+  sidecar_conflicts: number;
+  errors: number;
+};
+
 export type TakeoutStatus = {
   source_subdir: string;
   dest_subdir: string;
@@ -24,6 +39,8 @@ export type TakeoutStatus = {
   source_paths_count: number;
   pending_sidecars: number;
   allow_upload: boolean;
+  available_subdirs: string[];
+  last_job: TakeoutLastJob | null;
   archives: TakeoutArchiveItem[];
 };
 
