@@ -9,6 +9,7 @@ import stat
 import tempfile
 import unicodedata
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -738,14 +739,70 @@ def process_single_zip(
         save_state(config.state_file, state)
 
 
+def resolve_user_subdir(
+    scan_root: Path,
+    raw_subdir: str,
+    *,
+    allow_empty: bool = False,
+    create: bool = False,
+) -> Path:
+    root_resolved = scan_root.resolve()
+    cleaned = raw_subdir.strip().replace("\\", "/")
+    if not cleaned:
+        if not allow_empty:
+            raise ArchiveSecurityError("subdirectory path must not be empty")
+        return root_resolved
+    if (
+        cleaned.startswith("/")
+        or "\x00" in cleaned
+        or len(cleaned) > MAX_ARCHIVE_PATH_LEN
+    ):
+        raise ArchiveSecurityError("invalid subdirectory path")
+    parts = [part for part in cleaned.split("/") if part and part != "."]
+    if not parts:
+        if not allow_empty:
+            raise ArchiveSecurityError("subdirectory path must not be empty")
+        return root_resolved
+    if ":" in parts[0] or any(part == ".." for part in parts):
+        raise ArchiveSecurityError("invalid subdirectory path")
+    candidate = root_resolved.joinpath(*parts)
+    if candidate.is_symlink():
+        raise ArchiveSecurityError("subdirectory symlink rejected")
+    if create:
+        candidate.mkdir(parents=True, exist_ok=True)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ArchiveSecurityError("subdirectory escapes user scan directory")
+    return resolved
+
+
+def discover_takeout_zips(source_dir: Path) -> list[Path]:
+    if not source_dir.exists() or not source_dir.is_dir():
+        return []
+    return sorted(
+        path
+        for path in source_dir.iterdir()
+        if path.is_file() and not path.is_symlink() and path.suffix.lower() == ".zip"
+    )
+
+
 def import_takeout_zips(
     zip_paths: list[Path],
     config: ImportConfig,
+    *,
+    on_zip_done: Callable[[int, int, Path, ImportSummary], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> tuple[ImportSummary, ImportState]:
     state = load_state(config.state_file)
     summary = ImportSummary()
-    for zip_path in sorted(zip_paths):
+    ordered = sorted(zip_paths)
+    total = len(ordered)
+    for index, zip_path in enumerate(ordered, start=1):
+        if should_cancel is not None and should_cancel():
+            break
         process_single_zip(zip_path, config, state, summary)
+        if on_zip_done is not None:
+            on_zip_done(index, total, zip_path, summary)
     summary.sidecars_pending = len(state.pending_sidecars)
     logger.info(
         "takeout import finished: zips=%s skipped=%s added=%s dedup=%s sidecars=%s pending=%s conflicts=%s errors=%s",

@@ -614,7 +614,8 @@
       "remove_small_thumbnails": "Remove small thumbnails",
       "embed_nature_photos": "Look at animal and plant photos",
       "measure_faces": "Measure faces",
-      "export_movie": "Export movie"
+      "export_movie": "Export movie",
+      "import_takeout": "Import Google Takeout"
     },
     "queuebusy": {
       "reason": "A job is running. Start this one when it has finished.",

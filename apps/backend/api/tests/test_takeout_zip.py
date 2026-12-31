@@ -7,14 +7,17 @@ from pathlib import Path
 import pytest
 
 from api.metadata.takeout_zip import (
+    ArchiveSecurityError,
     ImportConfig,
     ImportState,
     LayoutMode,
+    discover_takeout_zips,
     extract_series_id,
     import_takeout_zips,
     load_state,
     normalize_archive_path,
     resolve_sidecar_target_path,
+    resolve_user_subdir,
 )
 
 TINY_PNG_A = b"\x89PNG\r\n\x1a\nPAYLOAD_ALPHA_0001"
@@ -338,3 +341,50 @@ def test_path_helpers_and_zip_slip_rejection(tmp_path: Path) -> None:
     assert summary.sidecars_associated == 0
     assert len(state.payloads) == 0
     assert not (tmp_path / "evil.png").exists()
+
+
+def test_resolve_user_subdir_enforces_confinement_and_discovery(
+    tmp_path: Path,
+) -> None:
+    scan_root = tmp_path / "user_library"
+    scan_root.mkdir()
+    inbox = resolve_user_subdir(scan_root, "TakeoutInbox", create=True)
+    assert inbox == (scan_root / "TakeoutInbox").resolve()
+    assert resolve_user_subdir(scan_root, "", allow_empty=True) == scan_root.resolve()
+
+    for bad in ("", "/etc", "../escape", "sub/../../escape", "C:/Windows", "a\x00b"):
+        with pytest.raises(ArchiveSecurityError):
+            resolve_user_subdir(scan_root, bad)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = scan_root / "escape_link"
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ArchiveSecurityError):
+        resolve_user_subdir(scan_root, "escape_link")
+
+    zip_a = write_zip64(inbox / "takeout-20261229T000000Z-001.zip", {})
+    zip_b = write_zip64(inbox / "takeout-20261229T000000Z-002.zip", {})
+    (inbox / "readme.txt").write_text("ignore", encoding="utf-8")
+    discovered = discover_takeout_zips(inbox)
+    assert discovered == [zip_a, zip_b]
+
+
+def test_import_takeout_zips_progress_and_cancellation(tmp_path: Path) -> None:
+    src_dir = tmp_path / "takeout"
+    src_dir.mkdir()
+    zip_001, zip_002 = build_cross_archive_zips(src_dir)
+    dest_dir = tmp_path / "library"
+    state_file = tmp_path / "state.json"
+    progress_calls: list[tuple[int, int, str]] = []
+
+    config = ImportConfig(dest_root=dest_dir, state_file=state_file, layout="shard")
+    summary, state = import_takeout_zips(
+        [zip_001, zip_002],
+        config,
+        on_zip_done=lambda cur, tot, zp, _s: progress_calls.append((cur, tot, zp.name)),
+        should_cancel=lambda: len(progress_calls) >= 1,
+    )
+    assert summary.zips_processed == 1
+    assert progress_calls == [(1, 2, zip_001.name)]
+    assert len(state.completed_zips) == 1

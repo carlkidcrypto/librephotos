@@ -22,6 +22,7 @@ import { useLibraryWatch } from "../preparation/useLibraryWatch";
 import { SettingsPageFrame } from "../SettingsPageFrame";
 import { PhotoFolderModal } from "../setup/PhotoFolderModal";
 import { JobQueueBusyNotice } from "./JobQueueBusyNotice";
+import { GoogleTakeoutCard } from "./GoogleTakeoutCard";
 import classes from "./Library.module.css";
 import { LibraryActions } from "./LibraryActions";
 import { MissingPhotosBadge } from "./MissingPhotosBadge";
@@ -149,6 +150,12 @@ export function Library() {
             )}
           </Stack>
         </SettingsCard>
+
+        <GoogleTakeoutCard
+          busyReason={busyReason}
+          scanBlocked={scanBlocked}
+          hasScanDirectory={hasScanDirectory}
+        />
 
         <PhotoFolderModal opened={scanDirectorySetupOpen} onClose={closeScanDirectorySetup} />
 
