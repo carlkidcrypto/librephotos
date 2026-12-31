@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 IN_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024
 COPY_CHUNK_BYTES = 1024 * 1024
 TAKEOUT_JSON_MAX_BYTES = 512 * 1024
+MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_PATH_LEN = 1024
 RATIO_CHECK_MIN_BYTES = 10 * 1024 * 1024
 NAME_LIMIT = 46
@@ -235,6 +236,10 @@ def is_takeout_media_json(raw_bytes: bytes) -> bool:
 def load_state(state_file: Path) -> ImportState:
     if not state_file.exists():
         return ImportState()
+    if state_file.is_symlink():
+        raise ArchiveSecurityError("state file symlink rejected")
+    if state_file.stat().st_size > MAX_STATE_FILE_BYTES:
+        raise ArchiveSecurityError("state file exceeds MAX_STATE_FILE_BYTES")
     raw = json.loads(state_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return ImportState()
@@ -765,12 +770,16 @@ def resolve_user_subdir(
         return root_resolved
     if ":" in parts[0] or any(part == ".." for part in parts):
         raise ArchiveSecurityError("invalid subdirectory path")
-    candidate = root_resolved.joinpath(*parts)
-    if candidate.is_symlink():
-        raise ArchiveSecurityError("subdirectory symlink rejected")
+    current = root_resolved
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise ArchiveSecurityError("subdirectory symlink rejected")
+        if current.exists() and not current.resolve().is_relative_to(root_resolved):
+            raise ArchiveSecurityError("subdirectory escapes user scan directory")
     if create:
-        candidate.mkdir(parents=True, exist_ok=True)
-    resolved = candidate.resolve()
+        current.mkdir(parents=True, exist_ok=True)
+    resolved = current.resolve()
     if not resolved.is_relative_to(root_resolved):
         raise ArchiveSecurityError("subdirectory escapes user scan directory")
     return resolved

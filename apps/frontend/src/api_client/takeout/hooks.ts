@@ -103,6 +103,15 @@ export async function uploadTakeoutZipChunked(
   file: File,
   onProgress?: (percent: number) => void
 ): Promise<TakeoutUploadChunkResponse> {
+  const headerBytes = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  const isZipHeader =
+    headerBytes.length === 4 &&
+    headerBytes[0] === 0x50 &&
+    headerBytes[1] === 0x4b &&
+    (headerBytes[2] === 0x03 || headerBytes[2] === 0x05 || headerBytes[2] === 0x07);
+  if (!isZipHeader) {
+    throw new Error(`${file.name} is not a valid ZIP archive.`);
+  }
   const uploadId = makeUploadId();
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE_BYTES));
   let lastResponse: TakeoutUploadChunkResponse | null = null;

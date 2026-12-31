@@ -282,7 +282,11 @@ class LongRunningJob(models.Model):
         JOB_DELETE_MISSING_PHOTOS,
         JOB_REPAIR_FILE_VARIANTS,
     )
-    PATH_CHANGE_JOB_TYPES = (JOB_MOVE_PHOTOS, JOB_RENAME_PHOTOS)
+    PATH_CHANGE_JOB_TYPES = (
+        JOB_MOVE_PHOTOS,
+        JOB_RENAME_PHOTOS,
+        JOB_IMPORT_TAKEOUT,
+    )
 
     # Jobs over every user's photos or the instance's files: one at a time on
     # the instance, whichever admin starts it.

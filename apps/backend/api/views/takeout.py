@@ -40,6 +40,11 @@ UPLOAD_SUBDIR = ".takeout_uploads"
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SAFE_ZIP_NAME_RE = re.compile(r"^[A-Za-z0-9._() -]{1,200}\.zip$", re.IGNORECASE)
 MAX_CHUNK_BYTES = 32 * 1024 * 1024
+MAX_UPLOAD_CHUNKS = 10_240
+MAX_UPLOAD_ARCHIVE_BYTES = 50 * 1024 * 1024 * 1024
+MAX_UPLOAD_DIR_FILES = 100
+MAX_STATUS_ARCHIVES = 500
+ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 
 def _require_scan_root(user: User) -> Path:
@@ -60,16 +65,95 @@ def _resolve_or_400(
         raise ValidationError(str(exc), code="invalid_subdir") from exc
 
 
-def _parse_int_field(raw: object, field: str, minimum: int = 0) -> int:
+def _validate_dest_subdir(raw_subdir: str) -> str:
+    cleaned = raw_subdir.strip().replace("\\", "/")
+    parts = [part for part in cleaned.split("/") if part and part != "."]
+    if not parts or any(part.startswith(".") for part in parts):
+        raise ValidationError(
+            "Destination subfolder cannot be empty or hidden.",
+            code="invalid_subdir",
+        )
+    return cleaned
+
+
+def _parse_int_field(
+    raw: object, field: str, minimum: int = 0, maximum: int | None = None
+) -> int:
     if not isinstance(raw, (int, str)):
         raise ValidationError(f"Invalid integer for {field}.", code="invalid_param")
     try:
         value = int(raw)
     except ValueError:
         raise ValidationError(f"Invalid integer for {field}.", code="invalid_param")
-    if value < minimum:
-        raise ValidationError(f"{field} must be >= {minimum}.", code="invalid_param")
+    if value < minimum or (maximum is not None and value > maximum):
+        raise ValidationError(f"{field} is out of range.", code="invalid_param")
     return value
+
+
+def _safe_upload_paths(
+    upload_dir: Path, upload_id: str, raw_name: str
+) -> tuple[Path, Path, Path]:
+    upload_root = upload_dir.resolve()
+    raw_part = upload_root / f".{upload_id}.part"
+    raw_meta = upload_root / f".{upload_id}.meta"
+    raw_final = upload_root / raw_name
+    for candidate in (raw_part, raw_meta, raw_final):
+        if candidate.is_symlink():
+            raise ValidationError("Symlink destination rejected.", code="invalid_path")
+        if not candidate.resolve().is_relative_to(upload_root):
+            raise ValidationError("Invalid upload destination.", code="invalid_path")
+    return raw_part, raw_meta, raw_final
+
+
+def _validate_upload_session(
+    upload_dir: Path, part_path: Path, meta_path: Path, chunk_index: int
+) -> None:
+    if chunk_index == 0:
+        if len(list(upload_dir.iterdir())) >= MAX_UPLOAD_DIR_FILES * 2:
+            raise ValidationError(
+                "Too many staged upload files.", code="upload_limit_exceeded"
+            )
+        return
+    if not part_path.exists() or not meta_path.exists():
+        raise ValidationError("Upload session not found.", code="missing_upload")
+    expected_index = int(meta_path.read_text(encoding="utf-8").strip())
+    if chunk_index != expected_index:
+        raise ValidationError(
+            "Out-of-order upload chunk rejected.", code="invalid_chunk_index"
+        )
+
+
+def _write_upload_chunk(
+    part_path: Path,
+    chunk_obj: UploadedFile,
+    chunk_index: int,
+) -> int:
+    mode = "wb" if chunk_index == 0 else "ab"
+    existing_size = 0 if chunk_index == 0 else part_path.stat().st_size
+    written = 0
+    header_checked = chunk_index > 0
+    with part_path.open(mode) as fh:
+        for block in chunk_obj.chunks():
+            if not header_checked:
+                if not block.startswith(ZIP_MAGIC_PREFIXES):
+                    raise ValidationError(
+                        "Uploaded file is not a valid ZIP archive.",
+                        code="invalid_zip",
+                    )
+                header_checked = True
+            written += len(block)
+            if written > MAX_CHUNK_BYTES:
+                raise ValidationError(
+                    "Chunk exceeds maximum size.", code="chunk_too_large"
+                )
+            if existing_size + written > MAX_UPLOAD_ARCHIVE_BYTES:
+                raise ValidationError(
+                    "Archive exceeds maximum upload size.", code="upload_too_large"
+                )
+            fh.write(block)
+    if not header_checked:
+        raise ValidationError("Empty upload chunk rejected.", code="invalid_zip")
+    return existing_size + written
 
 
 class TakeoutStatusView(APIView):
@@ -86,11 +170,16 @@ class TakeoutStatusView(APIView):
         user = request_user(request)
         scan_root = _require_scan_root(user)
         source_subdir = str(request.query_params.get("source_subdir", "TakeoutInbox"))
-        dest_subdir = str(request.query_params.get("dest_subdir", "Takeout"))
+        dest_subdir = _validate_dest_subdir(
+            str(request.query_params.get("dest_subdir", "Takeout"))
+        )
         source_dir = _resolve_or_400(scan_root, source_subdir, allow_empty=True)
         dest_dir = _resolve_or_400(scan_root, dest_subdir, allow_empty=False)
         zips = discover_takeout_zips(source_dir)
-        state = load_state(dest_dir / ".takeout_import_state.json")
+        try:
+            state = load_state(dest_dir / ".takeout_import_state.json")
+        except ArchiveSecurityError as exc:
+            raise ValidationError(str(exc), code="invalid_state") from exc
 
         archives: list[dict[str, object]] = []
         total_size = 0
@@ -107,18 +196,19 @@ class TakeoutStatusView(APIView):
             )
             if is_done:
                 completed_count += 1
-            archives.append(
-                {
-                    "name": zip_path.name,
-                    "size_bytes": zip_stat.st_size,
-                    "completed": is_done,
-                    "errors": checkpoint.errors if checkpoint is not None else 0,
-                }
-            )
+            if len(archives) < MAX_STATUS_ARCHIVES:
+                archives.append(
+                    {
+                        "name": zip_path.name,
+                        "size_bytes": zip_stat.st_size,
+                        "completed": is_done,
+                        "errors": checkpoint.errors if checkpoint is not None else 0,
+                    }
+                )
 
         payload = {
             "source_subdir": source_subdir.strip(),
-            "dest_subdir": dest_subdir.strip(),
+            "dest_subdir": dest_subdir,
             "source_exists": source_dir.exists() and source_dir.is_dir(),
             "archive_count": len(zips),
             "total_size_bytes": total_size,
@@ -144,12 +234,18 @@ class TakeoutImportView(APIView):
         user = request_user(request)
         scan_root = _require_scan_root(user)
         body = parse_body(request, TakeoutImportRequestSerializer)
+        dest_subdir = _validate_dest_subdir(str(body["dest_subdir"]))
         source_dir = _resolve_or_400(
             scan_root, str(body["source_subdir"]), allow_empty=True
         )
         dest_dir = _resolve_or_400(
-            scan_root, str(body["dest_subdir"]), allow_empty=False, create=True
+            scan_root, dest_subdir, allow_empty=False, create=True
         )
+        if source_dir == dest_dir:
+            raise ValidationError(
+                "Source and destination folders must be different.",
+                code="invalid_subdir",
+            )
         zips = discover_takeout_zips(source_dir)
         if not zips:
             raise ValidationError(
@@ -202,45 +298,35 @@ class TakeoutUploadChunkView(APIView):
                 code="invalid_filename",
             )
 
-        chunk_index = _parse_int_field(
-            request.data.get("chunk_index"), "chunk_index", 0
-        )
         total_chunks = _parse_int_field(
-            request.data.get("total_chunks"), "total_chunks", 1
+            request.data.get("total_chunks"), "total_chunks", 1, MAX_UPLOAD_CHUNKS
         )
-        if chunk_index >= total_chunks:
-            raise ValidationError(
-                "chunk_index must be less than total_chunks.",
-                code="invalid_chunk_index",
-            )
-
+        chunk_index = _parse_int_field(
+            request.data.get("chunk_index"), "chunk_index", 0, total_chunks - 1
+        )
         chunk_obj = request.FILES.get("chunk")
         if not isinstance(chunk_obj, UploadedFile):
             raise ValidationError("Missing chunk file.", code="missing_chunk")
-        if chunk_obj.size is not None and chunk_obj.size > MAX_CHUNK_BYTES:
-            raise ValidationError("Chunk exceeds maximum size.", code="chunk_too_large")
 
-        part_path = (upload_dir / f".{upload_id}.part").resolve()
-        final_path = (upload_dir / raw_name).resolve()
-        if not part_path.is_relative_to(upload_dir) or not final_path.is_relative_to(
-            upload_dir
-        ):
-            raise ValidationError("Invalid upload destination.", code="invalid_path")
-        if part_path.is_symlink() or final_path.is_symlink():
-            raise ValidationError("Symlink destination rejected.", code="invalid_path")
+        part_path, meta_path, final_path = _safe_upload_paths(
+            upload_dir, upload_id, raw_name
+        )
+        _validate_upload_session(upload_dir, part_path, meta_path, chunk_index)
 
-        mode = "wb" if chunk_index == 0 else "ab"
-        if chunk_index > 0 and not part_path.exists():
-            raise ValidationError("Upload session not found.", code="missing_upload")
-        with part_path.open(mode) as fh:
-            for block in chunk_obj.chunks():
-                fh.write(block)
+        try:
+            size_bytes = _write_upload_chunk(part_path, chunk_obj, chunk_index)
+        except ValidationError:
+            if chunk_index == 0 and part_path.exists():
+                part_path.unlink()
+            raise
 
         completed = chunk_index + 1 == total_chunks
-        target_path = part_path
         if completed:
             os.replace(part_path, final_path)
-            target_path = final_path
+            if meta_path.exists():
+                meta_path.unlink()
+        else:
+            meta_path.write_text(str(chunk_index + 1), encoding="utf-8")
 
         payload = {
             "upload_id": upload_id,
@@ -249,6 +335,6 @@ class TakeoutUploadChunkView(APIView):
             "total_chunks": total_chunks,
             "completed": completed,
             "source_subdir": UPLOAD_SUBDIR,
-            "size_bytes": target_path.stat().st_size,
+            "size_bytes": size_bytes,
         }
         return Response(TakeoutUploadChunkResponseSerializer(payload).data)

@@ -7,12 +7,17 @@ import tracemalloc
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from api.metadata.takeout_zip import (
     TAKEOUT_JSON_MAX_BYTES,
+    ArchiveSecurityError,
     ImportConfig,
     import_takeout_zips,
     is_takeout_media_json,
+    load_state,
     normalize_archive_path,
+    resolve_user_subdir,
 )
 
 SAFE_PNG = b"\x89PNG\r\n\x1a\nSAFE_PAYLOAD"
@@ -163,3 +168,22 @@ def test_deep_json_recursion_and_symlink_zip_deletion_blocked(tmp_path: Path) ->
     assert real_zip.exists()
     assert link_zip.is_symlink()
     assert state.completed_zips[link_zip.name].deleted is False
+
+
+def test_intermediate_symlink_mkdir_and_state_file_guards(tmp_path: Path) -> None:
+    scan_root = tmp_path / "scan"
+    scan_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, scan_root / "pivot")
+
+    with pytest.raises(ArchiveSecurityError):
+        resolve_user_subdir(scan_root, "pivot/nested/dir", create=True)
+    assert not (outside / "nested").exists()
+
+    real_state = tmp_path / "real_state.json"
+    real_state.write_text("{}", encoding="utf-8")
+    link_state = scan_root / ".takeout_import_state.json"
+    os.symlink(real_state, link_state)
+    with pytest.raises(ArchiveSecurityError):
+        load_state(link_state)

@@ -27,8 +27,15 @@ def import_takeout_job(
     if job is None:
         return
     try:
-        source_path = Path(str(options["source_dir"]))
-        dest_path = Path(str(options["dest_dir"]))
+        scan_root = Path(user.scan_directory).resolve()
+        source_path = Path(str(options["source_dir"])).resolve()
+        dest_path = Path(str(options["dest_dir"])).resolve()
+        if not source_path.is_relative_to(scan_root) or not dest_path.is_relative_to(
+            scan_root
+        ):
+            raise ValueError("Takeout import paths escape user scan directory")
+        if source_path == dest_path:
+            raise ValueError("Source and destination directories must differ")
         layout: LayoutMode = (
             "relative" if options.get("layout") == "relative" else "shard"
         )
