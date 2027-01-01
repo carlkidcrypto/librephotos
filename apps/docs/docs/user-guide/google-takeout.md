@@ -31,7 +31,8 @@ You do not need to run a tool that copies the JSON values into the files first.
 
 <Since version="1.10.0" /> For large multi-part Takeout exports (100+ GB across many ZIP64 archives)
 or recurring annual end-of-year backups, you can stream directly from the `.zip` files without
-unzipping them first:
+unzipping them first — either from the **Library** page (**Google Takeout Import** card, supporting
+both server-folder streaming and browser chunked `.zip` uploads) or from the command line:
 
 ```bash
 python manage.py import_takeout \

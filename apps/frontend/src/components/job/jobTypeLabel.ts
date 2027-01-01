@@ -44,6 +44,7 @@ const JOB_TYPE_KEYS: Partial<Record<number, ParseKeys>> = {
   39: "jobs.type.embed_nature_photos",
   40: "jobs.type.measure_faces",
   41: "jobs.type.export_movie",
+  42: "jobs.type.import_takeout",
 };
 
 /**
