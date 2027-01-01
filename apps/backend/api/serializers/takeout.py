@@ -58,6 +58,16 @@ class TakeoutImportRequestSerializer(serializers.Serializer[dict[str, object]]):
     scan_after_import = serializers.BooleanField(required=False, default=True)
 
 
+class TakeoutUploadChunkResponseSerializer(serializers.Serializer[dict[str, object]]):
+    upload_id = serializers.CharField()
+    filename = serializers.CharField()
+    chunk_index = serializers.IntegerField()
+    total_chunks = serializers.IntegerField()
+    completed = serializers.BooleanField()
+    source_subdir = serializers.CharField()
+    size_bytes = serializers.IntegerField()
+
+
 class TakeoutConflictItemSerializer(serializers.Serializer[dict[str, object]]):
     series_id = serializers.CharField()
     sidecar_path = serializers.CharField()
@@ -74,3 +84,8 @@ class TakeoutConflictsResponseSerializer(serializers.Serializer[dict[str, object
     dest_subdir = serializers.CharField()
     count = serializers.IntegerField()
     conflicts = TakeoutConflictItemSerializer(many=True)
+
+
+class TakeoutDeleteUploadResponseSerializer(serializers.Serializer[dict[str, object]]):
+    deleted = serializers.BooleanField()
+    filename = serializers.CharField()

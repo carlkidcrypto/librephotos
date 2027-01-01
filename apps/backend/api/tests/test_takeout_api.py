@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIRequestFactory, force_authenticate
 
@@ -13,6 +15,7 @@ from api.views.takeout import (
     TakeoutConflictsView,
     TakeoutImportView,
     TakeoutStatusView,
+    TakeoutUploadChunkView,
 )
 
 
@@ -96,6 +99,85 @@ class TakeoutApiTests(TestCase):
         )
         force_authenticate(req_same, user=self.user)
         assert TakeoutImportView.as_view()(req_same).status_code == 400
+
+    def test_chunked_upload_validates_zip_magic_and_order(self) -> None:
+        with patch("api.views.takeout.site_config") as mock_cfg:
+            mock_cfg.ALLOW_UPLOAD = True
+
+            bad_req = self.factory.post(
+                "/api/takeout/upload/",
+                {
+                    "upload_id": "abcdef123456",
+                    "filename": "fake.zip",
+                    "chunk_index": "0",
+                    "total_chunks": "1",
+                    "chunk": SimpleUploadedFile("fake.zip", b"NOT_A_ZIP_HEADER"),
+                },
+            )
+            force_authenticate(bad_req, user=self.user)
+            assert TakeoutUploadChunkView.as_view()(bad_req).status_code == 400
+
+            zip_bytes = _make_zip_bytes()
+            mid = len(zip_bytes) // 2
+            req_0 = self.factory.post(
+                "/api/takeout/upload/",
+                {
+                    "upload_id": "validupload1234",
+                    "filename": "takeout-20261230T000000Z-001.zip",
+                    "chunk_index": "0",
+                    "total_chunks": "2",
+                    "chunk": SimpleUploadedFile("part0", zip_bytes[:mid]),
+                },
+            )
+            force_authenticate(req_0, user=self.user)
+            resp_0 = TakeoutUploadChunkView.as_view()(req_0)
+            assert resp_0.status_code == 200
+            assert resp_0.data["completed"] is False
+
+            req_replay = self.factory.post(
+                "/api/takeout/upload/",
+                {
+                    "upload_id": "validupload1234",
+                    "filename": "takeout-20261230T000000Z-001.zip",
+                    "chunk_index": "0",
+                    "total_chunks": "2",
+                    "chunk": SimpleUploadedFile("part0", zip_bytes[:mid]),
+                },
+            )
+            force_authenticate(req_replay, user=self.user)
+            assert TakeoutUploadChunkView.as_view()(req_replay).status_code == 200
+
+            req_1 = self.factory.post(
+                "/api/takeout/upload/",
+                {
+                    "upload_id": "validupload1234",
+                    "filename": "takeout-20261230T000000Z-001.zip",
+                    "chunk_index": "1",
+                    "total_chunks": "2",
+                    "chunk": SimpleUploadedFile("part1", zip_bytes[mid:]),
+                },
+            )
+            force_authenticate(req_1, user=self.user)
+            resp_1 = TakeoutUploadChunkView.as_view()(req_1)
+            assert resp_1.status_code == 200
+            assert resp_1.data["completed"] is True
+            final_zip = (
+                self.scan_dir / ".takeout_uploads" / "takeout-20261230T000000Z-001.zip"
+            )
+            assert final_zip.read_bytes() == zip_bytes
+
+            del_bad = self.factory.delete("/api/takeout/upload/?filename=../escape.zip")
+            force_authenticate(del_bad, user=self.user)
+            assert TakeoutUploadChunkView.as_view()(del_bad).status_code == 400
+
+            del_ok = self.factory.delete(
+                "/api/takeout/upload/?filename=takeout-20261230T000000Z-001.zip"
+            )
+            force_authenticate(del_ok, user=self.user)
+            del_resp = TakeoutUploadChunkView.as_view()(del_ok)
+            assert del_resp.status_code == 200
+            assert del_resp.data["deleted"] is True
+            assert not final_zip.exists()
 
     def test_conflicts_endpoint_returns_preserved_sidecar_details(self) -> None:
         dest_dir = self.scan_dir / "Takeout"
