@@ -113,6 +113,7 @@ from api.views import (
     stacks,
     sync,
     tags,
+    takeout,
     timezone,
     updates,
     upgrade_tasks,
@@ -994,6 +995,9 @@ urlpatterns = [
     path("api/upload/seal/", upload.SealUploadImportsView.as_view()),
     path("api/upload/status/", upload.UploadStatusView.as_view()),
     re_path(r"^api/upload/?$", upload.UploadPhotosChunked.as_view()),
+    path("api/takeout/status/", takeout.TakeoutStatusView.as_view()),
+    path("api/takeout/import/", takeout.TakeoutImportView.as_view()),
+    path("api/takeout/conflicts/", takeout.TakeoutConflictsView.as_view()),
     # Mobile-v2 delta-sync feeds (doc 04)
     re_path(r"^api/sync/photos/?$", sync.SyncPhotosView.as_view()),
     re_path(r"^api/sync/persons/?$", sync.SyncPersonsView.as_view()),
