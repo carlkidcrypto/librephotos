@@ -10,8 +10,11 @@ from api.metadata.takeout_zip import (
     ImportConfig,
     ImportSummary,
     LayoutMode,
+    acquire_state_lock,
     discover_takeout_zips,
     import_takeout_zips,
+    load_state,
+    save_state,
 )
 from api.models import LongRunningJob, User
 
@@ -58,8 +61,9 @@ def import_takeout_job(
             keep_json=keep_json,
             delete_processed_zips=delete_processed_zips,
             force_replay=force_replay,
+            fsync_files=delete_processed_zips,
         )
-        summary, _ = import_takeout_zips(
+        summary, state = import_takeout_zips(
             zips,
             config,
             on_zip_done=report_progress,
@@ -67,8 +71,21 @@ def import_takeout_job(
         )
         if is_job_cancelled(job.job_id):
             return
-        if scan_after_import and summary.imported_files:
-            scan_photos(user, False, uuid.uuid4(), scan_files=summary.imported_files)
+        pending_files = list(state.pending_scan_files)
+        if scan_after_import and pending_files:
+            scan_result = scan_photos(
+                user, False, uuid.uuid4(), scan_files=pending_files
+            )
+            if scan_result is not False:
+                with acquire_state_lock(config.state_file):
+                    latest_state = load_state(config.state_file)
+                    scanned_set = set(pending_files)
+                    latest_state.pending_scan_files = [
+                        p
+                        for p in latest_state.pending_scan_files
+                        if p not in scanned_set
+                    ]
+                    save_state(config.state_file, latest_state)
         job.complete(
             result={
                 "zips_processed": summary.zips_processed,
